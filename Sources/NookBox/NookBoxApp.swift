@@ -133,6 +133,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var editorWindow: NSWindow!
     private var didFinishLaunching = false
     private var statusItem: NSStatusItem!
+    private var statusItemAppearanceObservation: NSKeyValueObservation?
     private var statsStatusItem: NSStatusItem?
     private var statusPanel: NSPanel?
     private var statusPanelHosting: NSHostingView<SystemStatusPopoverView>?
@@ -173,6 +174,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var lastHotkeyDispatch: (id: UInt32, at: ContinuousClock.Instant)?
     private var eventHandler: EventHandlerRef?
     private var isRestarting = false
+    private var isSilentMemoryResetExit = false
+    private var isScreenAsleepOrLocked = false
+    private var screenSleepResetTask: Task<Void, Never>?
+    private var screenStateObservers: [NSObjectProtocol] = []
+    private var distributedScreenStateObservers: [NSObjectProtocol] = []
     private var escapeMonitor: Any?
     private var recorder: ScreenRecorder?
     private var recordingWindow: NSWindow?
@@ -583,6 +589,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         watchdog.tolerance = 15
         RunLoop.main.add(watchdog, forMode: .common)
         idleMemoryWatchdogTimer = watchdog
+        installScreenStateObservers()
         scheduleMemoryTrim(delay: .seconds(12))
     }
 
@@ -638,14 +645,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         screenColorPicker.cancel(notify: false)
         systemStatus.shutdown()
         closeStatusPanel()
-        menuBarCollapse.stop()
+        if isSilentMemoryResetExit {
+            menuBarCollapse.prepareForSilentMemoryReset()
+        } else {
+            menuBarCollapse.stop()
+        }
         dockPreview.stop()
         desktopOrganizer.stop()
         clipboard.stop()
         pendingAutoPasteTask?.cancel()
         memoryTrimTask?.cancel()
+        screenSleepResetTask?.cancel()
+        screenSleepResetTask = nil
         idleMemoryWatchdogTimer?.invalidate()
         idleMemoryWatchdogTimer = nil
+        statusItemAppearanceObservation?.invalidate()
+        statusItemAppearanceObservation = nil
+        for observer in screenStateObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        screenStateObservers.removeAll()
+        for observer in distributedScreenStateObservers { DistributedNotificationCenter.default().removeObserver(observer) }
+        distributedScreenStateObservers.removeAll()
         regionAction?.cancel()
         silentOCRTask?.cancel()
         silentOCRTask = nil
@@ -1014,19 +1033,105 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
               !clipboard.hasActiveCaptureInFlight else {
             return false
         }
-        // Require genuine user HID inactivity (>= 45s without keyboard/mouse/trackpad
-        // input) so silent reset never fires while the user is actively working or
-        // about to press a screenshot shortcut.
         let hidIdleSeconds = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .null)
-        guard hidIdleSeconds >= 45.0 else {
+        return MemoryReclaimer.shouldPerformSilentMemoryReset(
+            footprintBytes: MemoryReclaimer.currentPhysicalFootprintBytes(),
+            hidIdleSeconds: hidIdleSeconds,
+            isScreenLockedOrAsleep: isSessionScreenLocked(),
+            hasActiveNativeMenuBarCollapse: menuBarCollapse.hasActiveNativeRestriction
+        )
+    }
+
+    private func isSessionScreenLocked() -> Bool {
+        if CGDisplayIsAsleep(CGMainDisplayID()) != 0 { return true }
+        if let session = CGSessionCopyCurrentDictionary() as? [String: Any] {
+            if (session["CGSSessionScreenIsLocked"] as? Bool) == true {
+                return true
+            }
+            // Live WindowServer query confirmed main display is awake AND session is unlocked:
+            // clear any stale notification flag so a missed unlock event never sticks.
+            isScreenAsleepOrLocked = false
             return false
         }
-        return MemoryReclaimer.currentPhysicalFootprintBytes() > MemoryReclaimer.defaultIdleResetThresholdBytes
+        return isScreenAsleepOrLocked
+    }
+
+    private func installScreenStateObservers() {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        screenStateObservers.append(
+            wsCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleScreenLockedOrSlept()
+                }
+            }
+        )
+        screenStateObservers.append(
+            wsCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleScreenUnlockedOrWoke()
+                }
+            }
+        )
+        screenStateObservers.append(
+            wsCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.screenSleepResetTask?.cancel()
+                    self?.screenSleepResetTask = nil
+                }
+            }
+        )
+        screenStateObservers.append(
+            wsCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleScreenUnlockedOrWoke()
+                }
+            }
+        )
+        let distCenter = DistributedNotificationCenter.default()
+        distributedScreenStateObservers.append(
+            distCenter.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleScreenLockedOrSlept()
+                }
+            }
+        )
+        distributedScreenStateObservers.append(
+            distCenter.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleScreenUnlockedOrWoke()
+                }
+            }
+        )
+        distributedScreenStateObservers.append(
+            distCenter.addObserver(forName: Notification.Name("AppleInterfaceThemeChangedNotification"), object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.applyStatusItemPreferences()
+                }
+            }
+        )
+    }
+
+    private func handleScreenLockedOrSlept() {
+        isScreenAsleepOrLocked = true
+        screenSleepResetTask?.cancel()
+        screenSleepResetTask = Task { @MainActor [weak self] in
+            do { try await SuspendingClock().sleep(for: .seconds(5)) } catch { return }
+            guard !Task.isCancelled, let self, self.isSessionScreenLocked() else { return }
+            self.screenSleepResetTask = nil
+            self.performSilentMemoryResetIfEligible()
+        }
+    }
+
+    private func handleScreenUnlockedOrWoke() {
+        isScreenAsleepOrLocked = false
+        screenSleepResetTask?.cancel()
+        screenSleepResetTask = nil
     }
 
     private func performSilentMemoryResetIfEligible() {
         guard canPerformSilentMemoryReset() else { return }
         isRestarting = true
+        isSilentMemoryResetExit = true
         model.persistCurrent()
         UserDefaults.standard.set(NSPasteboard.general.changeCount, forKey: ClipboardHistory.silentResetChangeCountKey)
         UserDefaults.standard.synchronize()
@@ -1039,6 +1144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             NSApp.terminate(nil)
         } catch {
             isRestarting = false
+            isSilentMemoryResetExit = false
         }
     }
 
@@ -2139,6 +2245,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         statusItem.button?.target = self
         statusItem.button?.action = #selector(toggleStatusMenu)
         statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        statusItemAppearanceObservation = statusItem.button?.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                self?.applyStatusItemPreferences()
+            }
+        }
         applyStatusItemPreferences()
         setupMenuBarCollapse()
         setupDockPreview()
@@ -2492,6 +2603,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private func setupDesktopOrganizer() {
         desktopOrganizer.onDesktopIconsToggled = { [weak self] hidden in
             self?.model.desktopIconsHidden = hidden
+        }
+        desktopOrganizer.onCanUndoChanged = { [weak self] canUndo in
+            self?.model.desktopOrganizerCanUndo = canUndo
         }
         desktopOrganizer.setup(
             initialState: DesktopOrganizerState(
@@ -4574,7 +4688,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             // actual size, capped to fit the screen.
             let visible = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1000, height: 750)
             let scale = max(1, screen?.backingScaleFactor ?? 2)
-            let natural = CGSize(width: image.size.width / scale, height: image.size.height / scale)
+            let natural: CGSize
+            if let cg = image.cgImageValue, cg.width > 0, cg.height > 0 {
+                natural = CGSize(width: CGFloat(cg.width) / scale, height: CGFloat(cg.height) / scale)
+            } else {
+                natural = image.size
+            }
             let fit = min(1, visible.width * 0.6 / natural.width, visible.height * 0.6 / natural.height)
             let size = CGSize(width: max(40, natural.width * fit), height: max(40, natural.width * fit) * ratio)
             frame = CGRect(x: visible.midX - size.width / 2, y: visible.midY - size.height / 2,
@@ -4712,6 +4831,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if let pluginWin = closed as? PluginWindow {
             pluginWindows.removeValue(forKey: pluginWin.pluginID)
             pluginSessions.removeValue(forKey: pluginWin.pluginID)
+            pluginWin.delegate = nil
             pluginWin.contentView = nil
         } else if let closedID = pluginWindows.first(where: { $0.value === closed })?.key {
             if closedID == NativePluginID.pdf.rawValue {
@@ -4719,6 +4839,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
             pluginWindows.removeValue(forKey: closedID)
             pluginSessions.removeValue(forKey: closedID)
+            closed.delegate = nil
             closed.contentView = nil
             if closed is ToolboxPanel {
                 ToolboxPanel.dismissColorPanelIfVisible()

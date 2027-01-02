@@ -80,6 +80,7 @@ struct ImageWatermarkView: View {
     @StoredState private var config = ImageWatermarkConfig()
     @StoredState private var logoImage: NSImage?
     @StoredState private var logoRevision = 0
+    @StoredState private var imageRevision = 0
     @StoredState private var watermarkedPreview: NSImage?
     @StoredState private var isRenderingWatermark = false
 
@@ -124,6 +125,7 @@ struct ImageWatermarkView: View {
         return [
             subMode.rawValue,
             hasImg,
+            String(imageRevision),
             String(imageHistory.count),
             contentKind.rawValue,
             hasLogo,
@@ -727,6 +729,7 @@ struct ImageWatermarkView: View {
     private func loadImage(_ image: NSImage, fileName: String?) {
         originalImage = image
         workingImage = image
+        imageRevision += 1
         imageHistory.removeAll()
         maskShapes.removeAll()
         clearDraft()
@@ -819,6 +822,7 @@ struct ImageWatermarkView: View {
             maskShapes.removeLast()
         } else if let prev = imageHistory.popLast() {
             workingImage = prev
+            imageRevision += 1
             setStatus(L("已撤销上一步去水印"))
         }
     }
@@ -826,6 +830,7 @@ struct ImageWatermarkView: View {
     private func resetToOriginal() {
         guard let original = originalImage else { return }
         workingImage = original
+        imageRevision += 1
         imageHistory.removeAll()
         maskShapes.removeAll()
         clearDraft()
@@ -863,6 +868,7 @@ struct ImageWatermarkView: View {
                     if outcome.didRemove {
                         pushHistory(source)
                         workingImage = outcome.image
+                        imageRevision += 1
                         maskShapes.removeAll()
                         suggestInpaintRetry = false
                         setStatus(L("去水印完成，可继续涂抹精修或导出"))
@@ -891,6 +897,7 @@ struct ImageWatermarkView: View {
                     if outcome.didRemove {
                         pushHistory(source)
                         workingImage = outcome.image
+                        imageRevision += 1
                         maskShapes.removeAll()
                         clearDraft()
                         setStatus(L("全图智能去水印完成，可按住「对比原图」查看效果"))

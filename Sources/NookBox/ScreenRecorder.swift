@@ -318,10 +318,13 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
     private var timeout: Task<Void, Never>?
     private var limit: Task<Void, Never>?
     private var joining: Task<Void, Never>?
+    private var startingSegment: Task<Void, Never>?
     private var completed = false
+    private var isStartingSegment = false
     private var pauseRequested = false
+    private var stopRequestedDuringStart = false
     private var restartForAudioChange = false
-    var isActive: Bool { stream != nil || paused || restartForAudioChange }
+    var isActive: Bool { stream != nil || paused || restartForAudioChange || isStartingSegment }
     var elapsedSeconds: TimeInterval { accumulatedSeconds + (startedAt.map { max(0, Date().timeIntervalSince($0)) } ?? 0) }
 
     func start(screen: NSScreen, selection: CGRect, format: RecordingFormat,
@@ -334,6 +337,9 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
         completed = false
         stopping = false
         paused = false
+        isStartingSegment = false
+        pauseRequested = false
+        stopRequestedDuringStart = false
         restartForAudioChange = false
         startedAt = nil
         accumulatedSeconds = 0
@@ -359,10 +365,15 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
     }
 
     private func startSegment() async throws {
-        guard let source, let folder else { throw RecordingError.empty }
+        guard let source, let folder, !completed else { throw CancellationError() }
+        isStartingSegment = true
+        defer { isStartingSegment = false }
         let screen = source.screen
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         try Task.checkCancellation()
+        guard !completed, !stopRequestedDuringStart, let activeFolder = self.folder, activeFolder == folder else {
+            throw CancellationError()
+        }
         guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
               let display = content.displays.first(where: { $0.displayID == number.uint32Value }) else { throw CaptureFailure.displayUnavailable }
         let filter: SCContentFilter
@@ -391,7 +402,7 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
             configuration.sampleRate = 48000
             configuration.channelCount = 2
         }
-        let url = folder.appendingPathComponent("segment-\(segments.count).mp4")
+        let url = activeFolder.appendingPathComponent("segment-\(segments.count).mp4")
         segmentURL = url
         let recordingConfiguration = SCRecordingOutputConfiguration()
         recordingConfiguration.outputURL = url
@@ -404,7 +415,21 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
         do {
             try stream.addRecordingOutput(output)
             try await stream.startCapture()
-            try Task.checkCancellation()
+            if completed || Task.isCancelled {
+                self.output = nil
+                self.stream = nil
+                try? await stream.stopCapture()
+                throw CancellationError()
+            }
+            if stopRequestedDuringStart {
+                stopRequestedDuringStart = false
+                await stopCurrentSegment()
+                return
+            }
+            if pauseRequested {
+                await stopCurrentSegment()
+                return
+            }
             if startedAt == nil { armTimeout() }
         } catch {
             self.output = nil
@@ -415,7 +440,14 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
     }
 
     func pause() async {
-        guard stream != nil, !completed else { return }
+        guard !completed else { return }
+        if isStartingSegment {
+            restartForAudioChange = false
+            stopRequestedDuringStart = false
+            pauseRequested = true
+            return
+        }
+        guard stream != nil else { return }
         if stopping {
             if restartForAudioChange {
                 restartForAudioChange = false
@@ -433,13 +465,36 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
         paused = false
         stopping = false
         pauseRequested = false
+        stopRequestedDuringStart = false
         restartForAudioChange = false
-        try await startSegment()
+        do {
+            try await startSegment()
+        } catch is CancellationError {
+            handleCancelledSegmentStart()
+        }
+    }
+
+    private func handleCancelledSegmentStart() {
+        guard !completed else { return }
+        if stopRequestedDuringStart {
+            stopRequestedDuringStart = false
+            stopping = true
+            finishSegments()
+        } else if pauseRequested {
+            pauseRequested = false
+            paused = true
+            stopping = false
+            onPaused?()
+        }
     }
 
     func cancel() async {
         completed = true
         restartForAudioChange = false
+        pauseRequested = false
+        stopRequestedDuringStart = false
+        startingSegment?.cancel()
+        startingSegment = nil
         timeout?.cancel()
         limit?.cancel()
         joining?.cancel()
@@ -467,6 +522,14 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
 
     func stop() async {
         guard !completed else { return }
+        if isStartingSegment {
+            stopRequestedDuringStart = true
+            pauseRequested = false
+            restartForAudioChange = false
+            stopping = true
+            startingSegment?.cancel()
+            return
+        }
         if stopping {
             // If we were mid-segment-split for an audio toggle, convert it
             // cleanly into a final stop once the segment finishes writing.
@@ -556,8 +619,8 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
     }
 
     nonisolated func recordingOutputDidFinishRecording(_ recordingOutput: SCRecordingOutput) {
-        Task { @MainActor in
-            guard self.output === recordingOutput, let url = self.segmentURL, !self.completed else { return }
+        Task { @MainActor [weak self] in
+            guard let self, self.output === recordingOutput, let url = self.segmentURL, !self.completed else { return }
             self.timeout?.cancel()
             self.limit?.cancel()
             self.stream = nil
@@ -575,10 +638,19 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
             } else if self.restartForAudioChange {
                 self.restartForAudioChange = false
                 self.stopping = false
-                do {
-                    try await self.startSegment()
-                } catch {
-                    self.finish(.failure(error))
+                self.startingSegment?.cancel()
+                self.startingSegment = Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    defer { self.startingSegment = nil }
+                    do {
+                        try await self.startSegment()
+                    } catch is CancellationError {
+                        self.handleCancelledSegmentStart()
+                    } catch {
+                        if !self.completed {
+                            self.finish(.failure(error))
+                        }
+                    }
                 }
             } else { self.finishSegments() }
         }

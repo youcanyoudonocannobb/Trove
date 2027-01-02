@@ -309,7 +309,7 @@ enum MarkdownDocumentTools {
               // Unordered / Task list
               if (/^[-*+]\\s+/.test(trim)) {
                 html += '<ul>';
-                while (i < lines.length && /^\\s*[-*+]\\s+/.test(lines[i])) {
+                while (i < lines.length && /^\\s*[-*+]\\s+/.test(lines[i]) && !/^([-*_])(?:\\s*\\1){2,}\\s*$/.test(lines[i].trim())) {
                   const item = lines[i].replace(/^\\s*[-*+]\\s+/, '');
                   const task = item.match(/^\\[([ xX])\\]\\s+(.*)$/);
                   if (task) {
@@ -1164,7 +1164,7 @@ private struct MarkdownPreviewWebView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> WKWebView {
         let controller = WKUserContentController()
-        controller.add(context.coordinator, name: "mdBridge")
+        controller.add(WeakMarkdownScriptMessageHandler(target: context.coordinator), name: "mdBridge")
         let config = WKWebViewConfiguration()
         config.userContentController = controller
         let webView = WKWebView(frame: .zero, configuration: config)
@@ -1335,5 +1335,14 @@ private struct MarkdownPreviewWebView: NSViewRepresentable {
                   let text = body["text"] as? String else { return }
             onCopyCode(text)
         }
+    }
+}
+
+/// Breaks the strong reference cycle between `WKUserContentController` and `MarkdownPreviewWebView.Coordinator`.
+private final class WeakMarkdownScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+    init(target: WKScriptMessageHandler) { self.target = target }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
     }
 }

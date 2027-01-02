@@ -198,17 +198,64 @@ enum JSONTool {
     }
 
     /// Fast local heuristic repair for common JSON typos (BOM, code fences,
-    /// comments, trailing commas, smart punctuation).
+    /// comments, trailing commas, smart punctuation outside string literals).
     static func localRepair(_ input: String) -> String? {
         var text = stripCodeFences(input)
             .replacingOccurrences(of: "\u{FEFF}", with: "")
-            .replacingOccurrences(of: "“", with: "\"")
-            .replacingOccurrences(of: "”", with: "\"")
-            .replacingOccurrences(of: "，", with: ",")
-            .replacingOccurrences(of: "：", with: ":")
+        text = normalizeSmartPunctuationOutsideStrings(text)
         text = stripComments(text)
         text = removeTrailingCommas(text)
         return try? format(text)
+    }
+
+    private static func normalizeSmartPunctuationOutsideStrings(_ input: String) -> String {
+        enum StringDelimiter { case none, ascii, smart }
+        var output = ""
+        output.reserveCapacity(input.count)
+        var delimiter = StringDelimiter.none
+        var escaped = false
+        for ch in input {
+            switch delimiter {
+            case .ascii:
+                output.append(ch)
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    delimiter = .none
+                }
+            case .smart:
+                if escaped {
+                    output.append(ch)
+                    escaped = false
+                } else if ch == "\\" {
+                    output.append(ch)
+                    escaped = true
+                } else if ch == "”" || ch == "“" || ch == "\"" {
+                    output.append("\"")
+                    delimiter = .none
+                } else {
+                    output.append(ch)
+                }
+            case .none:
+                switch ch {
+                case "\"":
+                    delimiter = .ascii
+                    output.append(ch)
+                case "“", "”":
+                    delimiter = .smart
+                    output.append("\"")
+                case "，":
+                    output.append(",")
+                case "：":
+                    output.append(":")
+                default:
+                    output.append(ch)
+                }
+            }
+        }
+        return output
     }
 
     private static func removeTrailingCommas(_ input: String) -> String {

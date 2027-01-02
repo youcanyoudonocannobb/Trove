@@ -155,10 +155,17 @@ struct HotkeySettings: Codable, Equatable {
             tokens.contains("cmd")
         guard control || option || shift || command else { return nil }
 
-        var remaining = normalized
-        for removable in ["control", "ctrl", "option", "opt", "alt", "shift",
-                          "command", "cmd", "⌃", "⌥", "⇧", "⌘", "+", "＋", "-", "—", "–", " ", "\u{3000}"] {
-            remaining = remaining.replacingOccurrences(of: removable, with: "")
+        var strippedModifiers = normalized
+        for modifierToken in ["control", "ctrl", "option", "opt", "alt", "shift",
+                              "command", "cmd", "⌃", "⌥", "⇧", "⌘", " ", "\u{3000}"] {
+            strippedModifiers = strippedModifiers.replacingOccurrences(of: modifierToken, with: "")
+        }
+        var remaining = strippedModifiers
+        for separator in ["+", "＋", "-", "—", "–"] {
+            remaining = remaining.replacingOccurrences(of: separator, with: "")
+        }
+        if remaining.isEmpty && strippedModifiers.hasSuffix("-") {
+            remaining = "-"
         }
         let key = inputKeyAliases[remaining] ?? remaining.uppercased()
         guard let code = keyCodes[key], let canonicalKey = keyNames[UInt16(code)] else { return nil }

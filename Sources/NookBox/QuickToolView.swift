@@ -144,9 +144,6 @@ enum LauncherActiveMode: Equatable, Hashable {
     static func fromSpaceTrigger(_ rawToken: String) -> Self? {
         let lower = rawToken.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty else { return nil }
-        if let style = VariableNamingStyle.fromCommand(lower) {
-            return .variable(style)
-        }
         switch lower {
         case "b64", "base64":
             return .codec(.base64)
@@ -177,6 +174,9 @@ enum LauncherActiveMode: Equatable, Hashable {
         case "web", "site", "bm", "bookmark", "书签", "常用网址", "打开网址", "网址直达":
             return .web
         default:
+            if let style = VariableNamingStyle.fromCommand(lower) {
+                return .variable(style)
+            }
             if QuickLauncherCommand.isAllRandomKeyword(lower) {
                 return .randomAll
             }
@@ -195,7 +195,7 @@ enum LauncherActiveMode: Equatable, Hashable {
             (.codec(.hex), ["hex"]),
             (.color, ["color", "rgb", "hsl", "ys", "颜色", "色值", "颜色转换"]),
             (.timestamp, ["ts", "time", "timestamp", "sjc", "时间戳"]),
-            (.textCase(), ["case", "dxx", "dx", "xx", "lower", "lowercase", "title", "swap", "rmb", "大小写", "大小写转换", "大写", "小写", "转大写", "转小写", "金额大写", "大写金额"]),
+            (.textCase(), ["case", "dxx", "dx", "xx", "upper", "uppercase", "lower", "lowercase", "title", "swap", "rmb", "大小写", "大小写转换", "大写", "小写", "转大写", "转小写", "金额大写", "大写金额"]),
             (.files, ["file", "find", "wj", "文件", "文件搜索"]),
             (.web, ["web", "site", "bm", "bookmark", "书签", "常用网址", "打开网址", "网址直达", "快速网址"]),
             (.randomAll, ["random", "mock", "faker", "sj", "随机", "随机数据", "假数据", "测试数据"])

@@ -905,11 +905,12 @@ struct EditorFeatureChecks {
                     "Keys 1–\(MarkTool.toolbarOrder.count) must pick the toolbar tools in order (got \(picked))")
         try require(!MarkTool.toolbarOrder.contains(.picker),
                     "Eyedropper (.picker) must not appear in the screen selection toolbar")
-        try require(MarkTool.forShortcut("0") == nil &&
+        try require(MarkTool.forShortcut("0") == .pointer &&
+                    MarkTool.forShortcut("v") == .pointer &&
                     MarkTool.forShortcut("9") == nil &&
                     MarkTool.forShortcut("10") == nil &&
                     MarkTool.forShortcut("a") == nil,
-                    "Other keys must not pick a tool")
+                    "0/v switch to pointer and other non-toolbar keys must not pick a tool")
         try require(!picked.contains(.highlighter),
                     "No number key may select a tool that is not shown in the toolbar")
     }
@@ -5502,6 +5503,13 @@ struct EditorFeatureChecks {
         let repaired = try requireValue(JSONTool.localRepair(fenced), "localRepair should fix fenced/commented/trailing-comma JSON")
         _ = try JSONTool.parse(repaired)
         try require(repaired.contains("\"NookBox\""), "Repaired JSON must preserve values")
+
+        let innerChinesePunct = "{\"note\": \"标题：包含“引号”，测试\", “tag“：“中文”，}"
+        let repairedInner = try requireValue(JSONTool.localRepair(innerChinesePunct),
+                                             "localRepair must preserve Chinese quotes/commas/colons inside string values")
+        _ = try JSONTool.parse(repairedInner)
+        try require(repairedInner.contains("标题：包含“引号”，测试") && repairedInner.contains("\"tag\""),
+                    "String literal Chinese punctuation must not be corrupted: \(repairedInner)")
     }
 
     static func codeConverterAndJSONModelChecks() async throws {

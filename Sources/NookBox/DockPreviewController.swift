@@ -854,7 +854,8 @@ final class DockPreviewController: NSObject {
     private var pendingAppPID: pid_t?
     private var displayedApp: DockAXInspector.HoveredApp?
     private var rawWindowsByID: [String: DockAXInspector.RawWindow] = [:]
-    private var generation = 0
+    private var pendingShowGeneration = 0
+    private var displayGeneration = 0
     private var idleTeardownWorkItem: DispatchWorkItem?
 
     func setup(initialState: DockPreviewState) {
@@ -1049,8 +1050,8 @@ final class DockPreviewController: NSObject {
 
     private func presentPreview(for hovered: DockAXInspector.HoveredApp) {
         guard state.isEnabled else { return }
-        generation += 1
-        let requestGen = generation
+        pendingShowGeneration += 1
+        let requestGen = pendingShowGeneration
         let includeMinimized = state.showMinimizedWindows
         let pid = hovered.pid
         let appName = hovered.appName
@@ -1063,7 +1064,7 @@ final class DockPreviewController: NSObject {
             )
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard let self, requestGen == self.generation, self.state.isEnabled else { return }
+                    guard let self, requestGen == self.pendingShowGeneration, self.state.isEnabled else { return }
                     // Re-check live cursor so a fast exit never pops up a stale preview.
                     let cursor = NSEvent.mouseLocation
                     let stillOnIcon = hovered.dockItemFrame.insetBy(dx: -10, dy: -10).contains(cursor)
@@ -1076,7 +1077,7 @@ final class DockPreviewController: NSObject {
                         self.dismiss()
                         return
                     }
-                    self.displayPanel(for: hovered, rawWindows: rawWindows, generation: requestGen)
+                    self.displayPanel(for: hovered, rawWindows: rawWindows)
                 }
             }
         }
@@ -1084,9 +1085,10 @@ final class DockPreviewController: NSObject {
 
     private func displayPanel(
         for hovered: DockAXInspector.HoveredApp,
-        rawWindows: [DockAXInspector.RawWindow],
-        generation requestGen: Int
+        rawWindows: [DockAXInspector.RawWindow]
     ) {
+        displayGeneration += 1
+        let activeGen = displayGeneration
         displayedApp = hovered
         rawWindowsByID = Dictionary(rawWindows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
 
@@ -1129,11 +1131,11 @@ final class DockPreviewController: NSObject {
                 false,
                 onScreenWindowsOnly: true
             ) else { return }
-            guard requestGen == self.generation, !Task.isCancelled else { return }
+            guard activeGen == self.displayGeneration, !Task.isCancelled else { return }
 
             let matching = content.windows.filter { targetIDs[$0.windowID] != nil }
             for scWindow in matching {
-                guard requestGen == self.generation, !Task.isCancelled else { return }
+                guard activeGen == self.displayGeneration, !Task.isCancelled else { return }
                 let fit = DockPreviewGeometry.aspectFitSize(
                     content: scWindow.frame.size,
                     max: CGSize(width: maxSize.width * scale, height: maxSize.height * scale)
@@ -1149,7 +1151,7 @@ final class DockPreviewController: NSObject {
                     contentFilter: filter,
                     configuration: config
                 ) {
-                    guard requestGen == self.generation, !Task.isCancelled else { return }
+                    guard activeGen == self.displayGeneration, !Task.isCancelled else { return }
                     let image = NSImage(
                         cgImage: cgImage,
                         size: NSSize(width: fit.width / scale, height: fit.height / scale)
@@ -1226,9 +1228,9 @@ final class DockPreviewController: NSObject {
             DockAXInspector.toggleMinimize(raw)
         }
         if let app = displayedApp {
-            let gen = generation
+            let gen = displayGeneration
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { [weak self] in
-                guard let self, gen == self.generation else { return }
+                guard let self, gen == self.displayGeneration else { return }
                 self.presentPreview(for: app)
             }
         }
@@ -1249,7 +1251,9 @@ final class DockPreviewController: NSObject {
     }
 
     private func cancelPendingShow() {
-        generation += 1
+        if showWorkItem != nil || pendingAppPID != nil {
+            pendingShowGeneration += 1
+        }
         showWorkItem?.cancel()
         showWorkItem = nil
     }
@@ -1282,7 +1286,8 @@ final class DockPreviewController: NSObject {
     }
 
     private func dismiss(releasePanelImmediately: Bool = false) {
-        generation += 1
+        displayGeneration += 1
+        pendingShowGeneration += 1
         cancelPendingShow()
         cancelPendingHide()
         idleTeardownWorkItem?.cancel()

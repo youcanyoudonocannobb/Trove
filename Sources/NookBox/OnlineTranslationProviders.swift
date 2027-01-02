@@ -246,7 +246,7 @@ struct YoudaoTranslationService: Sendable {
             try Task.checkCancellation()
             output.append(try await translateChunk(part, sourceCode: sourceCode, targetCode: targetCode, credentials: credentials))
         }
-        let combined = output.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+        let combined = output.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !combined.isEmpty else { throw OnlineTranslationError.emptyResponse(L("有道翻译")) }
         return combined
     }
@@ -512,7 +512,7 @@ struct TencentTranslationService: Sendable {
             try Task.checkCancellation()
             output.append(try await translateChunk(part, sourceCode: sourceCode, targetCode: targetCode, credentials: credentials))
         }
-        let combined = output.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+        let combined = output.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !combined.isEmpty else { throw OnlineTranslationError.emptyResponse(L("腾讯翻译")) }
         return combined
     }

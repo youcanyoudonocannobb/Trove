@@ -74,6 +74,8 @@ final class ScreenColorPickerController: NSObject {
     private var windows: [ScreenColorPickerWindow] = []
     private var escapeHotKey: EventHotKeyRef?
     private var preparationTask: Task<Void, Never>?
+    private var preparationWatchdog: Task<Void, Never>?
+    private var preparationGeneration = 0
     private var fallbackSampler: NSColorSampler?
     private var cursorPushed = false
     private var onPick: ((LauncherColorPreview) -> Void)?
@@ -101,22 +103,32 @@ final class ScreenColorPickerController: NSObject {
         let keyID = EventHotKeyID(signature: OSType(0x53484747), id: 7)
         RegisterEventHotKey(53, 0, keyID, GetApplicationEventTarget(), 0, &escapeHotKey)
 
+        preparationGeneration += 1
+        let runGen = preparationGeneration
+        preparationWatchdog?.cancel()
+        preparationWatchdog = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(2500)) } catch { return }
+            guard let self, self.preparationGeneration == runGen, self.preparationTask != nil else { return }
+            self.preparationWatchdog = nil
+            self.preparationTask?.cancel()
+            self.preparationTask = nil
+            self.startFallbackSampler()
+        }
+
         preparationTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let watchdog = Task { @MainActor [weak self] in
-                do { try await Task.sleep(for: .milliseconds(2500)) } catch { return }
-                guard let self, self.preparationTask != nil else { return }
-                self.preparationTask?.cancel()
-                self.preparationTask = nil
-                self.startFallbackSampler()
+            defer {
+                if self.preparationGeneration == runGen {
+                    self.preparationWatchdog?.cancel()
+                    self.preparationWatchdog = nil
+                }
             }
-            defer { watchdog.cancel() }
             do {
                 let snapshots = try await ScreenCaptureService.captureDisplays(
                     screens,
                     excludingWindowIDs: excludingWindowIDs
                 )
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.preparationGeneration == runGen else { return }
                 self.preparationTask = nil
                 if snapshots.isEmpty {
                     self.startFallbackSampler()
@@ -126,7 +138,7 @@ final class ScreenColorPickerController: NSObject {
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.preparationGeneration == runGen else { return }
                 self.preparationTask = nil
                 self.startFallbackSampler()
             }
@@ -134,6 +146,9 @@ final class ScreenColorPickerController: NSObject {
     }
 
     func cancel(notify: Bool = true) {
+        preparationGeneration += 1
+        preparationWatchdog?.cancel()
+        preparationWatchdog = nil
         preparationTask?.cancel()
         preparationTask = nil
         fallbackSampler = nil

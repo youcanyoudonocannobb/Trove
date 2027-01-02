@@ -204,9 +204,10 @@ private final class ScreenRegionEditorView: NSView {
             }
         }
         // ✓, pin, OCR and translate also take a size still being typed.
-        model.finishPendingAnnotation = { [weak canvas] in
-            canvas?.applyPendingToolbarStyle()
-            canvas?.commitPendingText()
+        model.registerAnnotationFinisher(id: ObjectIdentifier(canvas)) { [weak canvas] in
+            guard let canvas, canvas.window?.isVisible == true, !canvas.isHiddenOrHasHiddenAncestor else { return }
+            canvas.applyPendingToolbarStyle()
+            canvas.commitPendingText()
         }
         subscription = model.objectWillChange.sink { [weak self] _ in
             self?.scheduleRefresh()
@@ -251,6 +252,7 @@ private final class ScreenRegionEditorView: NSView {
                 enabled: !model.isBusy, inPlace: true, filledShapes: model.fillShapes,
                 lineWidthPoints: model.markLineWidthPoints, numberSizePoints: model.numberSizePoints,
                 nextNumberValue: model.nextNumberValue,
+                nextNumberIsAdopted: model.nextNumberIsAdoptedFromSelection,
                 arrowDoubleHeaded: model.arrowDoubleHeaded,
                 textFontSize: model.textFontSize, textPresentation: model.textPresentation,
                 maskStyle: model.maskStyle, maskSizePoints: model.maskSizePoints,
@@ -710,6 +712,7 @@ private final class ScreenRegionEditorView: NSView {
             enabled: false, inPlace: true, filledShapes: model.fillShapes,
             lineWidthPoints: model.markLineWidthPoints, numberSizePoints: model.numberSizePoints,
             nextNumberValue: model.nextNumberValue,
+            nextNumberIsAdopted: model.nextNumberIsAdoptedFromSelection,
             arrowDoubleHeaded: model.arrowDoubleHeaded,
             textFontSize: model.textFontSize, textPresentation: model.textPresentation,
             maskStyle: model.maskStyle, maskSizePoints: model.maskSizePoints,

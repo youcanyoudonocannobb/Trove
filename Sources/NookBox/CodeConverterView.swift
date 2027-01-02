@@ -13,6 +13,7 @@ struct CodeConverterView: View {
     @StoredState private var isConverting = false
     @StoredState private var statusMessage: String?
     @StoredState private var statusIsError = false
+    @StoredState private var convertTask: Task<Void, Never>?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -25,6 +26,10 @@ struct CodeConverterView: View {
             statusBar
         }
         .background(Palette.background)
+        .onDisappear {
+            convertTask?.cancel()
+            convertTask = nil
+        }
     }
 
     // MARK: - Top Bar
@@ -71,6 +76,9 @@ struct CodeConverterView: View {
             .buttonStyle(ToolboxChipStyle())
 
             Button {
+                convertTask?.cancel()
+                convertTask = nil
+                isConverting = false
                 inputCode = ""
                 outputCode = ""
                 statusMessage = nil
@@ -263,6 +271,7 @@ struct CodeConverterView: View {
     }
 
     private func runConvert() {
+        convertTask?.cancel()
         let code = inputCode
         let src = sourceLanguage
         let dst = targetLanguage
@@ -271,7 +280,7 @@ struct CodeConverterView: View {
         isConverting = true
         statusIsError = false
         statusMessage = L("正在转换代码…")
-        Task {
+        convertTask = Task {
             do {
                 let result = try await CodeConverterService.convert(
                     code: code,
@@ -280,18 +289,26 @@ struct CodeConverterView: View {
                     configuration: cfg,
                     apiKey: key
                 )
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
+                    guard !Task.isCancelled else { return }
                     outputCode = result.code
                     isConverting = false
                     statusIsError = false
+                    convertTask = nil
                     statusMessage = result.usedAI
                         ? "\(L("转换完成（AI）"))：\(src.shortName) → \(dst.shortName)"
                         : "\(L("转换完成（本地离线模型生成）"))：\(src.shortName) → \(dst.shortName)"
                 }
+            } catch is CancellationError {
+                return
             } catch {
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
+                    guard !Task.isCancelled else { return }
                     isConverting = false
                     statusIsError = true
+                    convertTask = nil
                     statusMessage = error.localizedDescription
                 }
             }

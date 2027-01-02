@@ -359,7 +359,7 @@ struct SystemToolkitView: View {
                 viewModel.uninstall(app, includeRelated: viewModel.uninstallIncludeRelated)
             }
         } message: { app in
-            let extra = app.relatedURLs.isEmpty
+            let extra = (!viewModel.uninstallIncludeRelated || app.relatedURLs.isEmpty)
                 ? ""
                 : String(format: L("（含 %d 个关联缓存/配置项）"), app.relatedURLs.count)
             Text(String(format: L("将「%@」%@移到废纸篓，可随时从废纸篓还原。"), app.name, extra))

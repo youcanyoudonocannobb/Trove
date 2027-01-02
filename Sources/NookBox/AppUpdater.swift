@@ -428,6 +428,7 @@ final class AppUpdater: ObservableObject {
         retryTask?.cancel()
         retryTask = nil
         activeTask?.cancel()
+        let previousRelease = self.availableRelease
         if silent {
             isCheckingSilently = true
         } else {
@@ -475,7 +476,7 @@ final class AppUpdater: ObservableObject {
             } catch {
                 guard !Task.isCancelled else { return }
                 if !silent {
-                    self.state = .failed(error.localizedDescription, release: self.availableRelease)
+                    self.state = .failed(error.localizedDescription, release: previousRelease)
                     self.onAvailabilityChanged?()
                 } else if retryOnFailure {
                     self.retryTask = Task { @MainActor [weak self] in

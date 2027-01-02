@@ -1668,9 +1668,10 @@ struct PDFToolboxView: View {
         guard let doc = editDocument, let page = doc.page(at: selectedPageIndex) else { return }
         let box = page.bounds(for: .mediaBox)
         let fontSize: CGFloat = min(28, max(12, box.width * 0.028)).rounded()
-        let width = min(320, max(120, box.width * 0.45))
-        let height = ceil(fontSize * 1.35)
         let margin: CGFloat = 12
+        let availableWidth = max(40, box.width - margin * 2)
+        let width = min(availableWidth, min(320, max(120, box.width * 0.45)))
+        let height = ceil(fontSize * 1.35)
         let x = min(max(pagePoint.x, box.minX + margin), max(box.minX + margin, box.maxX - width - margin))
         let top = min(max(pagePoint.y, box.minY + height + margin), max(box.minY + height + margin, box.maxY - margin))
         let bounds = CGRect(x: x, y: top - height, width: width, height: height)

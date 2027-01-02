@@ -614,13 +614,16 @@ enum SystemSettingsCatalog {
                     guard seen.insert(standardized.path).inserted else { return }
                     let infoDict = NSDictionary(contentsOf: standardized.appendingPathComponent("Contents/Info.plist")) as? [String: Any]
                     let fileStem = standardized.deletingPathExtension().lastPathComponent
-                    let displayName = (try? standardized.resourceValues(forKeys: [.localizedNameKey]).localizedName)
-                        ?? (infoDict?["CFBundleDisplayName"] as? String)
+                    let rawName = (infoDict?["CFBundleDisplayName"] as? String)
                         ?? (infoDict?["NSPrefPaneIconLabel"] as? String)
                         ?? (infoDict?["CFBundleName"] as? String)
+                        ?? (try? standardized.resourceValues(forKeys: [.localizedNameKey]).localizedName)
                         ?? fileStem
-                    let cleanTitle = displayName.replacingOccurrences(of: "\n", with: " ")
+                    let trimmedName = rawName.replacingOccurrences(of: "\n", with: " ")
                         .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cleanTitle = trimmedName.lowercased().hasSuffix(".prefpane")
+                        ? String(trimmedName.dropLast(".prefpane".count))
+                        : trimmedName
                     guard !cleanTitle.isEmpty else { return }
                     let terms = buildTerms(title: cleanTitle, extra: [fileStem, "prefpane", "偏好设置"])
                     results.append(SystemSettingEntry(

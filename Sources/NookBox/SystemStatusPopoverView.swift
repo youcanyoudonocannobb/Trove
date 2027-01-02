@@ -1247,6 +1247,7 @@ private struct SmoothCapsuleSlider: View {
     let onTapIcon: () -> Void
 
     private let barHeight: CGFloat = 34
+    @StoredState private var didScrub = false
 
     var body: some View {
         GeometryReader { proxy in
@@ -1271,31 +1272,39 @@ private struct SmoothCapsuleSlider: View {
                         .frame(width: fillWidth)
                 }
 
-                Button(action: onTapIcon) {
-                    Image(systemName: symbol)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(iconOverFill ? Color.white : .secondary)
-                        .frame(width: barHeight, height: barHeight)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .help(isMuted ? L("取消静音") : L("静音"))
+                Image(systemName: symbol)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(iconOverFill ? Color.white : .secondary)
+                    .frame(width: barHeight, height: barHeight)
+                    .allowsHitTesting(false)
             }
             .clipShape(Capsule())
             .overlay(Capsule().strokeBorder(strokeColor, lineWidth: 0.75))
             .contentShape(Capsule())
-            .simultaneousGesture(
+            .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { gesture in
                         guard enabled else { return }
-                        // Let quick taps directly on the speaker button toggle mute without scrubbing.
-                        if gesture.startLocation.x <= barHeight && abs(gesture.translation.width) < 4 {
+                        if gesture.startLocation.x <= barHeight && !didScrub && abs(gesture.translation.width) < 4 {
                             return
                         }
+                        didScrub = true
                         let fraction = (gesture.location.x - barHeight * 0.5) / max(1, totalWidth - barHeight)
                         value = min(max(fraction, 0), 1)
                     }
+                    .onEnded { gesture in
+                        let scrubbed = didScrub
+                        didScrub = false
+                        guard enabled else { return }
+                        if !scrubbed && gesture.startLocation.x <= barHeight {
+                            onTapIcon()
+                        } else if !scrubbed {
+                            let fraction = (gesture.location.x - barHeight * 0.5) / max(1, totalWidth - barHeight)
+                            value = min(max(fraction, 0), 1)
+                        }
+                    }
             )
+            .help(isMuted ? L("点击喇叭取消静音，拖动调节音量") : L("点击喇叭静音，拖动调节音量"))
             .opacity(enabled ? 1 : 0.5)
         }
         .frame(height: barHeight)

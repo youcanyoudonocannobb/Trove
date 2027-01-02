@@ -291,18 +291,46 @@ struct MenuBarCollapseState: Equatable {
 
     /// Build the allow-list sent to `MenuBarClientCore`. Every running app that
     /// is not explicitly hidden stays allowed, along with NookBox itself and
-    /// core system extras.
+    /// core system extras. When `baselineAllowedBundles` is provided (captured
+    /// during the last unrestricted scan), apps launched *after* collapsing are
+    /// excluded from the allow-list because macOS places new status items at
+    /// the far left (to the left of the collapse boundary).
     static func allowedBundleIDs(
         runningBundles: [String],
         hiddenBundles: Set<String>,
-        ownBundleID: String?
+        ownBundleID: String?,
+        baselineAllowedBundles: Set<String>? = nil
     ) -> [String] {
-        var allowed = Set(runningBundles.filter { !hiddenBundles.contains($0) })
-        if let ownBundleID, !ownBundleID.isEmpty {
-            allowed.insert(ownBundleID)
+        var candidates = Set(runningBundles.filter { !hiddenBundles.contains($0) })
+        if let baselineAllowedBundles, !baselineAllowedBundles.isEmpty {
+            candidates.formIntersection(baselineAllowedBundles)
         }
-        allowed.formUnion(systemExtraBundles)
-        return allowed.sorted()
+        if let ownBundleID, !ownBundleID.isEmpty {
+            candidates.insert(ownBundleID)
+        }
+        candidates.formUnion(systemExtraBundles)
+        return candidates.sorted()
+    }
+
+    /// Reconcile a fresh Accessibility scan against previously known hidden
+    /// bundles so a partial/timed-out scan or transient empty AX snapshot never
+    /// wipes the collapse list and pops hidden menu bar icons back open.
+    static func resolvedHiddenBundlesAfterScan(
+        scannedHidden: Set<String>,
+        observedBundles: Set<String>,
+        didTimeOut: Bool,
+        previous: Set<String>,
+        preservingPreviousOnEmpty: Bool
+    ) -> Set<String> {
+        if !scannedHidden.isEmpty {
+            guard didTimeOut, !previous.isEmpty else { return scannedHidden }
+            let unobservedPrevious = previous.subtracting(observedBundles)
+            return scannedHidden.union(unobservedPrevious)
+        }
+        if preservingPreviousOnEmpty && !previous.isEmpty && (didTimeOut || observedBundles.isEmpty) {
+            return previous
+        }
+        return []
     }
 
     /// Normalize an app bundle URL path for reliable Dock `AXURL` matching.
@@ -666,31 +694,106 @@ private enum MenuBarIconScanner {
         let pid: pid_t
     }
 
-    private static let scanQueue = DispatchQueue(
+    struct ScanResult: Sendable {
+        let entries: [MenuBarIconEntry]
+        let didTimeOut: Bool
+    }
+
+    private final class ScanCollector: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [MenuBarIconEntry] = []
+        private var skippedDueToDeadline = false
+
+        func append(_ newEntries: [MenuBarIconEntry]) {
+            guard !newEntries.isEmpty else { return }
+            lock.lock()
+            entries.append(contentsOf: newEntries)
+            lock.unlock()
+        }
+
+        func markSkipped() {
+            lock.lock()
+            skippedDueToDeadline = true
+            lock.unlock()
+        }
+
+        func snapshot() -> (entries: [MenuBarIconEntry], didSkip: Bool) {
+            lock.lock()
+            let copy = entries
+            let skipped = skippedDueToDeadline
+            lock.unlock()
+            return (copy, skipped)
+        }
+    }
+
+    private static let coordinatorQueue = DispatchQueue(
         label: "dev.nookbox.menuBarCollapse.axScan",
         qos: .userInitiated
+    )
+    private static let workerQueue = DispatchQueue(
+        label: "dev.nookbox.menuBarCollapse.axScan.workers",
+        qos: .userInitiated,
+        attributes: .concurrent
     )
 
     static func scan(
         candidates: [Candidate],
-        completion: @escaping @MainActor @Sendable ([MenuBarIconEntry]) -> Void
+        completion: @escaping @MainActor @Sendable (ScanResult) -> Void
     ) {
-        scanQueue.async {
+        coordinatorQueue.async {
             guard AXIsProcessTrusted() else {
                 DispatchQueue.main.async {
-                    MainActor.assumeIsolated { completion([]) }
+                    MainActor.assumeIsolated { completion(ScanResult(entries: [], didTimeOut: false)) }
                 }
                 return
             }
-            let deadline = Date().addingTimeInterval(3.0)
-            var entries: [MenuBarIconEntry] = []
+            guard !candidates.isEmpty else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { completion(ScanResult(entries: [], didTimeOut: false)) }
+                }
+                return
+            }
+
+            let deadline = Date().addingTimeInterval(2.0)
+            let collector = ScanCollector()
+            let group = DispatchGroup()
+            let concurrencyLimit = DispatchSemaphore(value: 8)
+            var hitDeadline = false
+
             for candidate in candidates {
-                if Date() >= deadline { break }
-                for frame in itemFrames(pid: candidate.pid) {
-                    entries.append(MenuBarIconEntry(bundleID: candidate.bundleID, frame: frame))
+                if Date() >= deadline {
+                    hitDeadline = true
+                    break
+                }
+                let waitResult = concurrencyLimit.wait(timeout: .now() + max(0.01, deadline.timeIntervalSinceNow))
+                if waitResult == .timedOut {
+                    hitDeadline = true
+                    break
+                }
+                group.enter()
+                workerQueue.async {
+                    defer {
+                        concurrencyLimit.signal()
+                        group.leave()
+                    }
+                    guard Date() < deadline else {
+                        collector.markSkipped()
+                        return
+                    }
+                    let frames = itemFrames(pid: candidate.pid)
+                    if !frames.isEmpty {
+                        collector.append(frames.map { MenuBarIconEntry(bundleID: candidate.bundleID, frame: $0) })
+                    }
                 }
             }
-            let result = entries
+
+            let remaining = max(0.05, deadline.timeIntervalSinceNow)
+            let groupTimedOut = group.wait(timeout: .now() + remaining) == .timedOut
+            let snapshot = collector.snapshot()
+            let result = ScanResult(
+                entries: snapshot.entries,
+                didTimeOut: hitDeadline || snapshot.didSkip || groupTimedOut
+            )
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { completion(result) }
             }
@@ -707,7 +810,7 @@ private enum MenuBarIconScanner {
     }
 
     private static func copyElement(_ element: AXUIElement, attribute: String) -> AXUIElement? {
-        AXUIElementSetMessagingTimeout(element, 0.25)
+        AXUIElementSetMessagingTimeout(element, 0.15)
         var raw: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &raw) == .success,
               let raw,
@@ -717,7 +820,7 @@ private enum MenuBarIconScanner {
     }
 
     private static func copyChildren(_ element: AXUIElement) -> [AXUIElement] {
-        AXUIElementSetMessagingTimeout(element, 0.25)
+        AXUIElementSetMessagingTimeout(element, 0.15)
         var raw: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &raw) == .success,
               let children = raw as? [AXUIElement]
@@ -738,7 +841,7 @@ private enum MenuBarIconScanner {
     }
 
     private static func copyValue(_ element: AXUIElement, attribute: String) -> AXValue? {
-        AXUIElementSetMessagingTimeout(element, 0.25)
+        AXUIElementSetMessagingTimeout(element, 0.15)
         var raw: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &raw) == .success,
               let raw,
@@ -1008,6 +1111,8 @@ final class MenuBarUnreadBadgeView: NSView {
 final class MenuBarCollapseController: NSObject {
     static let toggleAutosaveName = "dev.nookbox.menuBarCollapse.toggle"
     static let separatorAutosaveName = "dev.nookbox.menuBarCollapse.separator"
+    static let persistedHiddenBundlesKey = "menuBarCollapse.lastHiddenBundles.v1"
+    static let persistedAllowedBaselineKey = "menuBarCollapse.lastAllowedBundles.v1"
 
     private(set) var state = MenuBarCollapseState()
     private(set) var engineKind: MenuBarCollapseEngineKind = MenuBarCollapseState.engineKind()
@@ -1030,6 +1135,7 @@ final class MenuBarCollapseController: NSObject {
     private var isScanning = false
     private var isScanningUnread = false
     private var lastHiddenBundles: Set<String> = []
+    private var lastAllowedBaselineBundles: Set<String> = []
     private var lastBoundaryMidX: CGFloat?
     private var lastScanDate: Date?
     private var lastAppliedAllowedBundles: [String]?
@@ -1041,8 +1147,13 @@ final class MenuBarCollapseController: NSObject {
     private var unreadTimer: Timer?
     private var fitCheckTask: DispatchWorkItem?
     private var debounceTask: DispatchWorkItem?
+    private var startupRetryTask: DispatchWorkItem?
     private var workspaceObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
+    private var screensWakeObserver: NSObjectProtocol?
+    private var sessionActiveObserver: NSObjectProtocol?
+    private var activeSpaceObserver: NSObjectProtocol?
+    private var screenUnlockObserver: NSObjectProtocol?
     private var screenObserver: NSObjectProtocol?
 
     var onCollapsedChanged: ((Bool) -> Void)?
@@ -1062,6 +1173,12 @@ final class MenuBarCollapseController: NSObject {
         engineKind == .nativeAllowList && state.isEnabled
     }
 
+    /// True while a process-bound macOS 27+ `MenuBarClientCore` restriction is
+    /// actively keeping menu bar icons collapsed.
+    var hasActiveNativeRestriction: Bool {
+        engineKind == .nativeAllowList && state.isEnabled && state.isCollapsed
+    }
+
     func setup(initialState: MenuBarCollapseState) {
         engineKind = MenuBarCollapseState.engineKind()
         state = initialState
@@ -1071,6 +1188,7 @@ final class MenuBarCollapseController: NSObject {
             ensureSeparatorItems()
         case .nativeAllowList:
             removeAllLegacyItems()
+            loadPersistedHiddenBundles()
         }
 
         installObservers()
@@ -1165,6 +1283,19 @@ final class MenuBarCollapseController: NSObject {
     }
 
     func stop() {
+        cancelTimersAndObservers()
+        releaseAllNativeAssertions()
+    }
+
+    /// Stops timers and observers for a silent memory-reset relaunch without
+    /// explicitly invalidating the active native assertion, so `MenuBarAgent`
+    /// holds collapsed icons as long as possible while the new instance boots.
+    func prepareForSilentMemoryReset() {
+        persistHiddenBundles()
+        cancelTimersAndObservers()
+    }
+
+    private func cancelTimersAndObservers() {
         cancelAutoCollapseTimer()
         arrangementTimer?.invalidate()
         arrangementTimer = nil
@@ -1176,7 +1307,8 @@ final class MenuBarCollapseController: NSObject {
         fitCheckTask = nil
         debounceTask?.cancel()
         debounceTask = nil
-        releaseAllNativeAssertions()
+        startupRetryTask?.cancel()
+        startupRetryTask = nil
         removeObservers()
     }
 
@@ -1457,9 +1589,14 @@ final class MenuBarCollapseController: NSObject {
             cancelAutoCollapseTimer()
             debounceTask?.cancel()
             debounceTask = nil
+            startupRetryTask?.cancel()
+            startupRetryTask = nil
             releaseAllNativeAssertions()
             setUnreadItems([])
             lastHiddenBundles = []
+            lastAllowedBaselineBundles = []
+            UserDefaults.standard.removeObject(forKey: Self.persistedHiddenBundlesKey)
+            UserDefaults.standard.removeObject(forKey: Self.persistedAllowedBaselineKey)
             lastBoundaryMidX = nil
             lastScanDate = nil
             setArrangement(.unavailable)
@@ -1507,11 +1644,51 @@ final class MenuBarCollapseController: NSObject {
         if notify { onCollapsedChanged?(state.isCollapsed) }
     }
 
-    private func evaluateNativeReadinessAndApply() {
+    private func loadPersistedHiddenBundles() {
+        let ownBundleID = Bundle.main.bundleIdentifier
+        if let stored = UserDefaults.standard.stringArray(forKey: Self.persistedHiddenBundlesKey) {
+            lastHiddenBundles = Set(stored.filter {
+                !$0.isEmpty && $0 != ownBundleID && !MenuBarCollapseState.systemExtraBundles.contains($0)
+            })
+        }
+        if let storedAllowed = UserDefaults.standard.stringArray(forKey: Self.persistedAllowedBaselineKey) {
+            lastAllowedBaselineBundles = Set(storedAllowed.filter { !$0.isEmpty })
+        }
+    }
+
+    private func persistHiddenBundles() {
+        guard engineKind == .nativeAllowList else { return }
+        let sortedHidden = lastHiddenBundles.sorted()
+        let existingHidden = UserDefaults.standard.stringArray(forKey: Self.persistedHiddenBundlesKey) ?? []
+        if existingHidden != sortedHidden {
+            UserDefaults.standard.set(sortedHidden, forKey: Self.persistedHiddenBundlesKey)
+        }
+        if !lastAllowedBaselineBundles.isEmpty {
+            let sortedAllowed = lastAllowedBaselineBundles.sorted()
+            let existingAllowed = UserDefaults.standard.stringArray(forKey: Self.persistedAllowedBaselineKey) ?? []
+            if existingAllowed != sortedAllowed {
+                UserDefaults.standard.set(sortedAllowed, forKey: Self.persistedAllowedBaselineKey)
+            }
+        }
+    }
+
+    private func evaluateNativeReadinessAndApply(forceReassert: Bool = false) {
         guard engineKind == .nativeAllowList, state.isEnabled else { return }
         if let blocker = nativeBlocker() {
             releaseAllNativeAssertions()
+            setUnreadItems([])
+            let wasCollapsed = state.isCollapsed
+            if state.isCollapsed {
+                state.expand()
+            }
             setIssue(blocker)
+            applyTooltipsAndAccessibility()
+            rescheduleAutoCollapseTimer()
+            updateUnreadTimerState()
+            onMainItemAppearanceChanged?()
+            if wasCollapsed != state.isCollapsed {
+                onCollapsedChanged?(state.isCollapsed)
+            }
             return
         }
         if issue == .needsAccessibility || issue == .outsideApplications {
@@ -1519,8 +1696,9 @@ final class MenuBarCollapseController: NSObject {
         }
         if state.isCollapsed {
             let currentAgent = Self.menuBarAgentPID()
-            if activeAssertion == nil || (currentAgent != nil && currentAgent != activeAgentPID) {
-                collapseNative()
+            let needsReassert = forceReassert || issue == .activationFailed
+            if needsReassert || activeAssertion == nil || (currentAgent != nil && currentAgent != activeAgentPID) {
+                collapseNative(forceReassert: needsReassert)
             }
         } else {
             scheduleExpandedScan(delay: 0.4)
@@ -1536,11 +1714,45 @@ final class MenuBarCollapseController: NSObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: task)
     }
 
-    private func collapseNative() {
+    private func scheduleStartupCollapseRetry(attempt: Int) {
+        guard engineKind == .nativeAllowList,
+              state.isEnabled,
+              state.isCollapsed,
+              attempt < 12 else { return }
+        startupRetryTask?.cancel()
+        let task = DispatchWorkItem { [weak self] in
+            guard let self, self.state.isEnabled, self.state.isCollapsed else { return }
+            self.collapseNative(startupAttempt: attempt + 1)
+        }
+        startupRetryTask = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: task)
+    }
+
+    private func collapseNative(forceReassert: Bool = false, startupAttempt: Int = 0) {
+        startupRetryTask?.cancel()
+        startupRetryTask = nil
+
+        // Fast path: if we already have a persisted/cached hidden list on startup
+        // or are re-asserting after wake/screen change, activate immediately without
+        // waiting for statusItem window layout or the 3s watchdog timer.
+        if !lastHiddenBundles.isEmpty {
+            if activeAssertion != nil || forceReassert {
+                activateNativeAllowList(hiddenBundles: lastHiddenBundles, force: forceReassert)
+                return
+            }
+            if lastScanDate == nil {
+                // Restored from persisted hidden bundles right after launch/silent reset:
+                // re-hide immediately with zero AX scan delay.
+                activateNativeAllowList(hiddenBundles: lastHiddenBundles, force: false)
+                return
+            }
+        }
+
         guard let boundaryItem = mainStatusItemProvider?(),
               boundaryItem.isVisible,
               let window = boundaryItem.button?.window,
               window.frame.width > 0 else {
+            scheduleStartupCollapseRetry(attempt: startupAttempt)
             return
         }
 
@@ -1549,10 +1761,10 @@ final class MenuBarCollapseController: NSObject {
         let iconUnmoved = lastBoundaryMidX.map { abs($0 - currentMidX) <= 4 } ?? false
 
         if cacheValid && iconUnmoved && !lastHiddenBundles.isEmpty && activeAssertion == nil {
-            activateNativeAllowList(hiddenBundles: lastHiddenBundles)
+            activateNativeAllowList(hiddenBundles: lastHiddenBundles, force: false)
         } else {
             if activeAssertion != nil && !lastHiddenBundles.isEmpty {
-                activateNativeAllowList(hiddenBundles: lastHiddenBundles)
+                activateNativeAllowList(hiddenBundles: lastHiddenBundles, force: forceReassert)
                 return
             }
             scanUnrestricted(applyIfCollapsed: true)
@@ -1560,9 +1772,13 @@ final class MenuBarCollapseController: NSObject {
     }
 
     private func scanUnrestricted(applyIfCollapsed: Bool) {
+        // Never scan AXExtrasMenuBar while our own allow-list assertion is active:
+        // hidden icons are removed from the menu bar, so scanning them would report
+        // an empty list and erroneously release the active collapse assertion.
         guard engineKind == .nativeAllowList,
               state.isEnabled,
               nativeBlocker() == nil,
+              activeAssertion == nil,
               !isScanning,
               let boundaryItem = mainStatusItemProvider?(),
               boundaryItem.isVisible,
@@ -1591,30 +1807,49 @@ final class MenuBarCollapseController: NSObject {
         }
 
         isScanning = true
-        MenuBarIconScanner.scan(candidates: candidates) { [weak self] entries in
+        MenuBarIconScanner.scan(candidates: candidates) { [weak self] scanResult in
             guard let self else { return }
             self.isScanning = false
             guard self.state.isEnabled else { return }
 
-            let hidden = MenuBarCollapseState.hiddenBundleIDs(
-                items: entries,
+            let scannedHidden = MenuBarCollapseState.hiddenBundleIDs(
+                items: scanResult.entries,
                 boundaryMinX: boundaryMinX,
                 screenMinX: screenMinX,
                 screenMaxX: screenMaxX,
                 ownBundleID: ownBundleID
             )
-            self.lastHiddenBundles = hidden
+            let observedBundles = Set(scanResult.entries.map(\.bundleID))
+            let resolvedHidden = MenuBarCollapseState.resolvedHiddenBundlesAfterScan(
+                scannedHidden: scannedHidden,
+                observedBundles: observedBundles,
+                didTimeOut: scanResult.didTimeOut,
+                previous: self.lastHiddenBundles,
+                preservingPreviousOnEmpty: applyIfCollapsed || self.state.isCollapsed
+            )
+            self.lastHiddenBundles = resolvedHidden
+            let baselineCandidates = Set(candidates.map(\.bundleID)).subtracting(resolvedHidden)
+            if !scanResult.didTimeOut && !observedBundles.isEmpty {
+                self.lastAllowedBaselineBundles = baselineCandidates
+            } else if self.lastAllowedBaselineBundles.isEmpty {
+                self.lastAllowedBaselineBundles = baselineCandidates
+            } else {
+                self.lastAllowedBaselineBundles.subtract(resolvedHidden)
+            }
+            if !resolvedHidden.isEmpty || (!scanResult.didTimeOut && !observedBundles.isEmpty) {
+                self.persistHiddenBundles()
+            }
             self.lastBoundaryMidX = boundaryMidX
             self.lastScanDate = Date()
 
-            if applyIfCollapsed && self.state.isCollapsed {
-                self.activateNativeAllowList(hiddenBundles: hidden)
+            if self.state.isCollapsed {
+                self.activateNativeAllowList(hiddenBundles: resolvedHidden, force: false)
                 self.pollUnreadBadges()
             }
         }
     }
 
-    private func activateNativeAllowList(hiddenBundles: Set<String>) {
+    private func activateNativeAllowList(hiddenBundles: Set<String>, force: Bool = false) {
         // Nothing to hide → release any active assertion so Now Playing, Focus,
         // and microphone/camera indicators remain visible.
         guard !hiddenBundles.isEmpty else {
@@ -1632,11 +1867,13 @@ final class MenuBarCollapseController: NSObject {
         let allowed = MenuBarCollapseState.allowedBundleIDs(
             runningBundles: runningBundles,
             hiddenBundles: hiddenBundles,
-            ownBundleID: Bundle.main.bundleIdentifier
+            ownBundleID: Bundle.main.bundleIdentifier,
+            baselineAllowedBundles: lastAllowedBaselineBundles.isEmpty ? nil : lastAllowedBaselineBundles
         )
 
         let currentAgentPID = Self.menuBarAgentPID()
-        if activeAssertion != nil,
+        if !force,
+           activeAssertion != nil,
            lastAppliedAllowedBundles == allowed,
            currentAgentPID == activeAgentPID {
             return
@@ -1777,7 +2014,22 @@ final class MenuBarCollapseController: NSObject {
 
         let targetBundleIDs: Set<String>
         if engineKind == .nativeAllowList {
-            targetBundleIDs = lastHiddenBundles
+            if lastAllowedBaselineBundles.isEmpty {
+                targetBundleIDs = lastHiddenBundles
+            } else {
+                let ownBundleID = Bundle.main.bundleIdentifier
+                let newlyHidden = Set(
+                    NSWorkspace.shared.runningApplications.compactMap { app -> String? in
+                        guard let bundleID = app.bundleIdentifier,
+                              bundleID != ownBundleID,
+                              !MenuBarCollapseState.systemExtraBundles.contains(bundleID),
+                              !lastAllowedBaselineBundles.contains(bundleID)
+                        else { return nil }
+                        return bundleID
+                    }
+                )
+                targetBundleIDs = lastHiddenBundles.union(newlyHidden)
+            }
         } else {
             let ownPID = ProcessInfo.processInfo.processIdentifier
             targetBundleIDs = Set(
@@ -1900,7 +2152,54 @@ final class MenuBarCollapseController: NSObject {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.handleEnvironmentChange()
+                    self?.handleEnvironmentChange(forceReassert: true)
+                }
+            }
+        }
+        if engineKind == .nativeAllowList {
+            if screensWakeObserver == nil {
+                screensWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                    forName: NSWorkspace.screensDidWakeNotification,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.handleEnvironmentChange(forceReassert: true)
+                    }
+                }
+            }
+            if sessionActiveObserver == nil {
+                sessionActiveObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                    forName: NSWorkspace.sessionDidBecomeActiveNotification,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.handleEnvironmentChange(forceReassert: true)
+                    }
+                }
+            }
+            if activeSpaceObserver == nil {
+                activeSpaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                    forName: NSWorkspace.activeSpaceDidChangeNotification,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.state.isEnabled, self.state.isCollapsed else { return }
+                        self.handleEnvironmentChange(forceReassert: true)
+                    }
+                }
+            }
+            if screenUnlockObserver == nil {
+                screenUnlockObserver = DistributedNotificationCenter.default().addObserver(
+                    forName: Notification.Name("com.apple.screenIsUnlocked"),
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.handleEnvironmentChange(forceReassert: true)
+                    }
                 }
             }
         }
@@ -1911,13 +2210,13 @@ final class MenuBarCollapseController: NSObject {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.handleEnvironmentChange()
+                    self?.handleEnvironmentChange(forceReassert: true)
                 }
             }
         }
     }
 
-    private func handleEnvironmentChange() {
+    private func handleEnvironmentChange(forceReassert: Bool = false) {
         if engineKind == .separator {
             scheduleCollapsedRefit(delay: 0.2)
             scheduleArrangementCheck(after: 0.4)
@@ -1926,10 +2225,10 @@ final class MenuBarCollapseController: NSObject {
         guard state.isEnabled else { return }
         debounceTask?.cancel()
         let task = DispatchWorkItem { [weak self] in
-            self?.evaluateNativeReadinessAndApply()
+            self?.evaluateNativeReadinessAndApply(forceReassert: forceReassert)
         }
         debounceTask = task
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: task)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: task)
     }
 
     private func removeObservers() {
@@ -1940,6 +2239,22 @@ final class MenuBarCollapseController: NSObject {
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil
+        }
+        if let screensWakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(screensWakeObserver)
+            self.screensWakeObserver = nil
+        }
+        if let sessionActiveObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(sessionActiveObserver)
+            self.sessionActiveObserver = nil
+        }
+        if let activeSpaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(activeSpaceObserver)
+            self.activeSpaceObserver = nil
+        }
+        if let screenUnlockObserver {
+            DistributedNotificationCenter.default().removeObserver(screenUnlockObserver)
+            self.screenUnlockObserver = nil
         }
         if let screenObserver {
             NotificationCenter.default.removeObserver(screenObserver)

@@ -277,7 +277,8 @@ final class LauncherIndex: ObservableObject {
 
     nonisolated static func scanApplications(
         roots: [URL] = LauncherIndex.roots,
-        topLevelAppFolders: [URL] = LauncherIndex.topLevelAppFolders()
+        topLevelAppFolders: [URL] = LauncherIndex.topLevelAppFolders(),
+        includeExtraSystemApps: Bool? = nil
     ) -> [LauncherEntry] {
         var seen = Set<String>()
         var results: [LauncherEntry] = []
@@ -372,8 +373,10 @@ final class LauncherIndex: ObservableObject {
             }
         }
 
-        for extraApp in Self.extraSystemApps where FileManager.default.fileExists(atPath: extraApp.path) {
-            appendApp(at: extraApp)
+        if includeExtraSystemApps ?? (roots == LauncherIndex.roots) {
+            for extraApp in Self.extraSystemApps where FileManager.default.fileExists(atPath: extraApp.path) {
+                appendApp(at: extraApp)
+            }
         }
 
         for root in roots {

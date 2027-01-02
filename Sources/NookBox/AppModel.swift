@@ -664,7 +664,15 @@ final class AppModel: ObservableObject {
     @Published var markColor = "E45F3C"
     @Published var markLineWidthPoints = AnnotationSizeMetrics.defaultLineWidthPoints
     @Published var numberSizePoints = AnnotationSizeMetrics.defaultNumberSizePoints
-    @Published var nextNumberValue = 1
+    private var isAdoptingStyle = false
+    private(set) var nextNumberIsAdoptedFromSelection = false
+    @Published var nextNumberValue = 1 {
+        didSet {
+            if !isAdoptingStyle {
+                nextNumberIsAdoptedFromSelection = false
+            }
+        }
+    }
     @Published var arrowDoubleHeaded = false
     @Published var textFontSize: Double = 20
     @Published var textPresentation: TextPresentation = .plain
@@ -713,6 +721,18 @@ final class AppModel: ObservableObject {
     var translateInstalledAppleBatch: (ImageTranslationAppleBatch) async throws -> [Int: String]? =
         AppleImageTranslation.translateIfInstalled
     var finishPendingAnnotation: (() -> Void)?
+    private var pendingAnnotationFinishers: [ObjectIdentifier: () -> Void] = [:]
+
+    func registerAnnotationFinisher(id: ObjectIdentifier, handler: @escaping () -> Void) {
+        pendingAnnotationFinishers[id] = handler
+    }
+
+    func commitPendingAnnotations() {
+        for finisher in pendingAnnotationFinishers.values {
+            finisher()
+        }
+        finishPendingAnnotation?()
+    }
     /// Values typed into toolbar fields (such as a size in pt) that are not
     /// committed yet, keyed by field. SwiftUI reports that such a field lost
     /// focus only after the click that caused it has been handled, so the
@@ -1509,8 +1529,11 @@ final class AppModel: ObservableObject {
         redoMarks = []
         let maxNum = record.marks.filter { $0.tool == .number }
             .compactMap { Int($0.text ?? "") }.max() ?? 0
+        isAdoptingStyle = true
         nextNumberValue = min(AnnotationSizeMetrics.numberValueRange.upperBound,
                               max(AnnotationSizeMetrics.numberValueRange.lowerBound, maxNum + 1))
+        isAdoptingStyle = false
+        nextNumberIsAdoptedFromSelection = false
         tool = .pointer
         notice = "已打开 \(record.title)"
         showEditor?()
@@ -1638,7 +1661,10 @@ final class AppModel: ObservableObject {
         marks = []
         undoMarks = []
         redoMarks = []
+        isAdoptingStyle = true
         nextNumberValue = 1
+        isAdoptingStyle = false
+        nextNumberIsAdoptedFromSelection = false
         tool = .pointer
         captureAspectRatio = .free
         notice = "编辑中 · 点击 ✅ 复制到剪贴板"
@@ -1647,7 +1673,11 @@ final class AppModel: ObservableObject {
         if translate || recognizeOnly || automatic {
             let shouldTranslate = translate || (!recognizeOnly && autoTranslate)
             presentTextWorkspace(shouldTranslate ? .text : .recognition)
-            recognize(thenTranslate: shouldTranslate)
+            if shouldTranslate {
+                recognize(thenTranslate: true)
+            } else {
+                recognizeCurrentMode()
+            }
         } else {
             if let inlineRect { showCaptureOverlay?(newImage, inlineRect) }
             else { showEditor?() }
@@ -1714,7 +1744,7 @@ final class AppModel: ObservableObject {
     }
 
     func confirmDraft() {
-        finishPendingAnnotation?()
+        commitPendingAnnotations()
         guard draftImage != nil else { return }
         cancelQRRecognition()
         // ✅ during 原图翻译 keeps the image as it is now.
@@ -1766,7 +1796,10 @@ final class AppModel: ObservableObject {
         marks = []
         undoMarks = []
         redoMarks = []
+        isAdoptingStyle = true
         nextNumberValue = 1
+        isAdoptingStyle = false
+        nextNumberIsAdoptedFromSelection = false
         tool = .pointer
         captureAspectRatio = .free
         editorMode = .annotation
@@ -1792,7 +1825,10 @@ final class AppModel: ObservableObject {
         marks = []
         undoMarks = []
         redoMarks = []
+        isAdoptingStyle = true
         nextNumberValue = 1
+        isAdoptingStyle = false
+        nextNumberIsAdoptedFromSelection = false
         errorMessage = nil
         notice = "已清空当前图片"
     }
@@ -1894,7 +1930,7 @@ final class AppModel: ObservableObject {
 
     func recognizeInWindow() {
         guard !isBusy, image != nil else { return }
-        finishPendingAnnotation?()
+        commitPendingAnnotations()
         restoreOriginalImage()
         presentTextWorkspace(.recognition)
         runOCR(mode: ocrMode, thenTranslate: false)
@@ -1905,7 +1941,7 @@ final class AppModel: ObservableObject {
     /// in-place translation of it.
     func recognizeQRCodes() {
         guard !isBusy, image != nil else { return }
-        finishPendingAnnotation?()
+        commitPendingAnnotations()
         restoreOriginalImage()
         guard let cg = image?.cgImageValue else { return }
         cancelQRRecognition()
@@ -1957,7 +1993,7 @@ final class AppModel: ObservableObject {
 
     func translateImage() {
         guard !isBusy else { return }
-        finishPendingAnnotation?()
+        commitPendingAnnotations()
         restoreOriginalImage()
         presentTextWorkspace(.text)
         if sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1980,7 +2016,7 @@ final class AppModel: ObservableObject {
             return
         }
         guard !isBusy, editorMode == .annotation, let base = image, let baseImage = base.cgImageValue else { return }
-        finishPendingAnnotation?()
+        commitPendingAnnotations()
         let provider = translationProvider
         let configuration = aiConfiguration
         let apiKey = aiAPIKey
@@ -2014,13 +2050,13 @@ final class AppModel: ObservableObject {
         imageTranslationWatchdog = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(180)) } catch { return }
             guard let self, self.imageTranslationRunID == runID else { return }
-            self.endImageTranslationRun(runID, feedback: L("原图翻译等待超时"))
+            self.endImageTranslationRun(runID, feedback: L("原图翻译等待超时"), cancel: true, restoreOnFailure: true)
         }
     }
 
     func setImageTranslationVisible(_ visible: Bool) {
         guard var result = imageTranslation, !isBusy, result.showsTranslation != visible else { return }
-        finishPendingAnnotation?()
+        commitPendingAnnotations()
         result.showsTranslation = visible
         let shown = visible ? result.translated : result.original
         let isDraft = draftImage != nil
@@ -2192,7 +2228,7 @@ final class AppModel: ObservableObject {
             persistCurrent()
         } catch {
             guard imageTranslationRunID == runID else { return }
-            endImageTranslationRun(runID, feedback: Self.imageTranslationMessage(for: error))
+            endImageTranslationRun(runID, feedback: Self.imageTranslationMessage(for: error), restoreOnFailure: true)
         }
     }
 
@@ -2222,9 +2258,12 @@ final class AppModel: ObservableObject {
         guard imageTranslationRunID == runID else { throw CancellationError() }
     }
 
-    private func endImageTranslationRun(_ runID: UUID, feedback: String?) {
+    private func endImageTranslationRun(_ runID: UUID, feedback: String?, cancel: Bool = false, restoreOnFailure: Bool = false) {
         guard imageTranslationRunID == runID else { return }
-        clearImageTranslationRun(cancel: false)
+        if restoreOnFailure {
+            restoreOriginalImage()
+        }
+        clearImageTranslationRun(cancel: cancel)
         if let feedback { showImageTranslationFeedback(feedback) }
     }
 
@@ -2976,9 +3015,19 @@ final class AppModel: ObservableObject {
 
     func deleteMark(_ id: UUID) {
         guard let index = marks.firstIndex(where: { $0.id == id }) else { return }
+        let removedTool = marks[index].tool
         undoMarks.append(marks)
         marks.remove(at: index)
         redoMarks = []
+        if removedTool == .number {
+            let maxNum = marks.filter { $0.tool == .number }
+                .compactMap { Int($0.text ?? "") }.max() ?? 0
+            isAdoptingStyle = true
+            nextNumberValue = min(AnnotationSizeMetrics.numberValueRange.upperBound,
+                                  max(AnnotationSizeMetrics.numberValueRange.lowerBound, maxNum + 1))
+            isAdoptingStyle = false
+            nextNumberIsAdoptedFromSelection = false
+        }
         persistCurrent()
     }
 
@@ -3021,7 +3070,10 @@ final class AppModel: ObservableObject {
             if let value = Int(mark.text ?? "") {
                 let clamped = min(AnnotationSizeMetrics.numberValueRange.upperBound,
                                   max(AnnotationSizeMetrics.numberValueRange.lowerBound, value))
+                isAdoptingStyle = true
                 if nextNumberValue != clamped { nextNumberValue = clamped }
+                isAdoptingStyle = false
+                nextNumberIsAdoptedFromSelection = true
             }
         }
         if mark.tool == .arrow, arrowDoubleHeaded != (mark.arrowDoubleHeaded == true) {
@@ -3152,7 +3204,7 @@ final class AppModel: ObservableObject {
     }
 
     func requestPin() {
-        finishPendingAnnotation?()
+        commitPendingAnnotations()
         stopImageTranslation()
         guard let output = renderedImage(), let pinImage else { return }
         // Read the on-screen area before discarding the draft clears it.

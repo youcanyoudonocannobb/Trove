@@ -122,7 +122,8 @@ enum DesktopOrganizerLogic {
         in directory: URL,
         existingNames: Set<String>
     ) -> URL {
-        if !existingNames.contains(fileName) {
+        let existingLower = Set(existingNames.map { $0.lowercased() })
+        if !existingLower.contains(fileName.lowercased()) {
             return directory.appendingPathComponent(fileName)
         }
         let ns = fileName as NSString
@@ -131,7 +132,7 @@ enum DesktopOrganizerLogic {
         var index = 2
         while true {
             let candidate = ext.isEmpty ? "\(stem) (\(index))" : "\(stem) (\(index)).\(ext)"
-            if !existingNames.contains(candidate) {
+            if !existingLower.contains(candidate.lowercased()) {
                 return directory.appendingPathComponent(candidate)
             }
             index += 1
@@ -721,8 +722,9 @@ private final class DesktopOrganizerPanel: NSPanel {
     override func sendEvent(_ event: NSEvent) {
         if headerDragHeight > 0, event.type == .leftMouseDown {
             let local = event.locationInWindow
-            let inHeaderY = local.y >= frame.height - headerDragHeight && local.y <= frame.height
-            let inDragX = local.x >= 0 && local.x < frame.width - headerTrailingButtonsWidth
+            let edgeInset: CGFloat = styleMask.contains(.resizable) ? 5 : 0
+            let inHeaderY = local.y >= frame.height - headerDragHeight && local.y <= frame.height - edgeInset
+            let inDragX = local.x >= edgeInset && local.x < frame.width - headerTrailingButtonsWidth
             if inHeaderY && inDragX {
                 let startMouse = NSEvent.mouseLocation
                 let startOrigin = frame.origin
@@ -774,6 +776,7 @@ final class DesktopOrganizerController: NSObject {
     private var lastMoves: [DesktopOrganizeMoveRecord] = []
 
     var onDesktopIconsToggled: ((Bool) -> Void)?
+    var onCanUndoChanged: ((Bool) -> Void)?
 
     var isBoardVisible: Bool {
         boardPanel?.isVisible == true
@@ -898,6 +901,7 @@ final class DesktopOrganizerController: NSObject {
             lastMoves = moves
             Self.saveLastMoves(moves)
             viewModel.canUndoLastOrganize = true
+            onCanUndoChanged?(true)
             viewModel.statusMessage = String(format: L("已整理 %d 项到「桌面整理」文件夹（可撤销）"), moves.count)
         }
         refreshAll()
@@ -924,6 +928,7 @@ final class DesktopOrganizerController: NSObject {
         lastMoves = []
         Self.saveLastMoves([])
         viewModel.canUndoLastOrganize = false
+        onCanUndoChanged?(false)
         viewModel.statusMessage = String(format: L("已还原 %d 项到桌面"), restored)
         refreshAll()
         return restored
@@ -1071,7 +1076,7 @@ final class DesktopOrganizerController: NSObject {
         )
         panel.minSize = NSSize(width: 320, height: 320)
         panel.headerDragHeight = 44
-        panel.headerTrailingButtonsWidth = 175
+        panel.headerTrailingButtonsWidth = 230
         panel.onFrameChanged = { frame in
             Self.saveBoardFrame(frame)
         }

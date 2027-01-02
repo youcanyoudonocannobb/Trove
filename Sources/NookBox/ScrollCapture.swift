@@ -679,7 +679,9 @@ final class ScrollCaptureController: ObservableObject {
                     let image = try await assembler.result()
                     guard !cancelled else { return }
                     self.task = nil
-                    onComplete?(NSImage(cgImage: image, size: .zero))
+                    let resultSize = CGSize(width: outputSize.width,
+                                            height: CGFloat(image.height) * outputSize.width / CGFloat(image.width))
+                    onComplete?(NSImage(cgImage: image, size: resultSize))
                 } catch {
                     guard !cancelled else { return }
                     self.task = nil

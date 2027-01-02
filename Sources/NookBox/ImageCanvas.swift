@@ -66,11 +66,13 @@ struct ImageCanvas: NSViewRepresentable {
         view.bindAnnotationEditing(to: model)
         view.onEscape = onEscape
         view.onZoom = { zoom = $0 }
+        guard model.activeEditor == "editor" else { return }
         view.configure(image: image, marks: marks, tool: tool, color: colorHex, zoom: zoom,
                        resetID: resetID, movesWindow: movesWindow, enabled: enabled,
                        filledShapes: filledShapes, lineWidthPoints: lineWidthPoints,
                        numberSizePoints: numberSizePoints,
                        nextNumberValue: nextNumberValue,
+                       nextNumberIsAdopted: model.nextNumberIsAdoptedFromSelection,
                        arrowDoubleHeaded: arrowDoubleHeaded, textFontSize: textFontSize,
                        textPresentation: textPresentation, maskStyle: maskStyle,
                        maskSizePoints: maskSizePoints, spotlightStrength: spotlightStrength)
@@ -90,7 +92,7 @@ extension NativeImageCanvas {
         onSelectMark = { [weak model] mark, size in model?.adoptStyle(of: mark, imagePointSize: size) }
         onColorPick = { [weak model] in model?.applyPickedColor($0) }
         onTextFontStep = { [weak model] in model?.stepTextFontSize($0) }
-        model.finishPendingAnnotation = { [weak self] in
+        model.registerAnnotationFinisher(id: ObjectIdentifier(self)) { [weak self] in
             guard let self, self.window?.isVisible == true, !self.isHiddenOrHasHiddenAncestor else { return }
             self.applyPendingToolbarStyle()
             self.commitPendingText()
@@ -151,6 +153,8 @@ final class NativeImageCanvas: NSView, NSTextViewDelegate {
     private var lineWidthPoints = AnnotationSizeMetrics.defaultLineWidthPoints
     private var numberSizePoints = AnnotationSizeMetrics.defaultNumberSizePoints
     private var nextNumberValue = 1
+    private var hasExplicitNextNumber = false
+    private var nextNumberIsAdopted = false
     private var arrowDoubleHeaded = false
     private var textFontSize: Double = 20
     private var textPresentation = TextPresentation.plain
@@ -211,7 +215,8 @@ final class NativeImageCanvas: NSView, NSTextViewDelegate {
                    filledShapes: Bool = false,
                    lineWidthPoints: Double = AnnotationSizeMetrics.defaultLineWidthPoints,
                    numberSizePoints: Double = AnnotationSizeMetrics.defaultNumberSizePoints,
-                   nextNumberValue: Int = 1,
+                   nextNumberValue: Int? = nil,
+                   nextNumberIsAdopted: Bool = false,
                    arrowDoubleHeaded: Bool = false, textFontSize: Double = 20,
                    textPresentation: TextPresentation = .plain, maskStyle: MaskStyle = .pixel,
                    maskSizePoints: Double = AnnotationSizeMetrics.defaultMaskSizePoints,
@@ -241,7 +246,17 @@ final class NativeImageCanvas: NSView, NSTextViewDelegate {
         self.filledShapes = filledShapes
         self.lineWidthPoints = lineWidthPoints
         self.numberSizePoints = numberSizePoints
-        self.nextNumberValue = nextNumberValue
+        if let nextNumberValue {
+            self.nextNumberValue = nextNumberValue
+            self.hasExplicitNextNumber = true
+            self.nextNumberIsAdopted = nextNumberIsAdopted
+        } else {
+            let maxNum = marks.filter { $0.tool == .number }.compactMap { Int($0.text ?? "") }.max() ?? 0
+            self.nextNumberValue = min(AnnotationSizeMetrics.numberValueRange.upperBound,
+                                       max(AnnotationSizeMetrics.numberValueRange.lowerBound, maxNum + 1))
+            self.hasExplicitNextNumber = false
+            self.nextNumberIsAdopted = false
+        }
         self.arrowDoubleHeaded = arrowDoubleHeaded
         self.textFontSize = textFontSize
         self.textPresentation = textPresentation
@@ -984,12 +999,13 @@ final class NativeImageCanvas: NSView, NSTextViewDelegate {
         if tool == .number {
             let existingNumbers = Set(marks.filter { $0.tool == .number }.compactMap { Int($0.text ?? "") })
             let stampValue: Int
-            if previousSelectedMark?.tool == .number, existingNumbers.contains(nextNumberValue) {
+            if !hasExplicitNextNumber || ((previousSelectedMark?.tool == .number || nextNumberIsAdopted) && existingNumbers.contains(nextNumberValue)) {
                 stampValue = min(AnnotationSizeMetrics.numberValueRange.upperBound,
-                                 (existingNumbers.max() ?? 0) + 1)
+                                 max(AnnotationSizeMetrics.numberValueRange.lowerBound, (existingNumbers.max() ?? 0) + 1))
             } else {
                 stampValue = nextNumberValue
             }
+            nextNumberIsAdopted = false
             // Advance local mirror synchronously before `onMark` so the
             // resulting model refresh never restyles the newly stamped badge.
             nextNumberValue = min(AnnotationSizeMetrics.numberValueRange.upperBound,

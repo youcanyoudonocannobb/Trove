@@ -175,6 +175,165 @@ struct PermissionChecks {
         try require(silentRejected, "Silent relaunch must validate bundle executable before exit")
     }
 
+    static func silentResetAndMenuBarCollapseStability() throws {
+        let highBytes: UInt64 = 64 * 1024 * 1024
+        let lowBytes: UInt64 = 32 * 1024 * 1024
+
+        // Below threshold never resets even when locked.
+        try require(
+            !MemoryReclaimer.shouldPerformSilentMemoryReset(
+                footprintBytes: lowBytes,
+                hidIdleSeconds: 1200,
+                isScreenLockedOrAsleep: true,
+                hasActiveNativeMenuBarCollapse: false
+            ),
+            "Silent reset must not trigger below memory threshold"
+        )
+        // Awake + expanded: triggers after >= 45s.
+        try require(
+            !MemoryReclaimer.shouldPerformSilentMemoryReset(
+                footprintBytes: highBytes,
+                hidIdleSeconds: 30,
+                isScreenLockedOrAsleep: false,
+                hasActiveNativeMenuBarCollapse: false
+            ) && MemoryReclaimer.shouldPerformSilentMemoryReset(
+                footprintBytes: highBytes,
+                hidIdleSeconds: 45,
+                isScreenLockedOrAsleep: false,
+                hasActiveNativeMenuBarCollapse: false
+            ),
+            "Awake expanded session should reset once HID idle reaches 45s"
+        )
+        // Awake + native menu bar collapsed: must NOT interrupt at 45s or 5 min; only >= 15 min AFK.
+        try require(
+            !MemoryReclaimer.shouldPerformSilentMemoryReset(
+                footprintBytes: highBytes,
+                hidIdleSeconds: 60,
+                isScreenLockedOrAsleep: false,
+                hasActiveNativeMenuBarCollapse: true
+            ) && !MemoryReclaimer.shouldPerformSilentMemoryReset(
+                footprintBytes: highBytes,
+                hidIdleSeconds: 600,
+                isScreenLockedOrAsleep: false,
+                hasActiveNativeMenuBarCollapse: true
+            ) && MemoryReclaimer.shouldPerformSilentMemoryReset(
+                footprintBytes: highBytes,
+                hidIdleSeconds: 900,
+                isScreenLockedOrAsleep: false,
+                hasActiveNativeMenuBarCollapse: true
+            ),
+            "Awake collapsed menu bar must defer silent reset until extended AFK (>= 15 min)"
+        )
+        // Screen locked/asleep + collapsed: resets silently after 4s debounce.
+        try require(
+            !MemoryReclaimer.shouldPerformSilentMemoryReset(
+                footprintBytes: highBytes,
+                hidIdleSeconds: 2,
+                isScreenLockedOrAsleep: true,
+                hasActiveNativeMenuBarCollapse: true
+            ) && MemoryReclaimer.shouldPerformSilentMemoryReset(
+                footprintBytes: highBytes,
+                hidIdleSeconds: 5,
+                isScreenLockedOrAsleep: true,
+                hasActiveNativeMenuBarCollapse: true
+            ),
+            "Locked or sleeping screen should allow silent reset while menu bar is collapsed"
+        )
+
+        // Partial timed-out AX scan must preserve unobserved previously hidden apps,
+        // while honoring apps explicitly observed on the visible right side.
+        let partialResult = MenuBarCollapseState.resolvedHiddenBundlesAfterScan(
+            scannedHidden: ["com.app.a"],
+            observedBundles: ["com.app.a", "com.app.visible"],
+            didTimeOut: true,
+            previous: ["com.app.a", "com.app.b", "com.app.visible"],
+            preservingPreviousOnEmpty: true
+        )
+        try require(
+            partialResult == ["com.app.a", "com.app.b"],
+            "Timed-out scan should preserve unobserved hidden bundles and drop apps observed as visible"
+        )
+
+        // Empty AX snapshot while collapsed must preserve previous hidden bundles instead of expanding.
+        let emptySnapshot = MenuBarCollapseState.resolvedHiddenBundlesAfterScan(
+            scannedHidden: [],
+            observedBundles: [],
+            didTimeOut: false,
+            previous: ["com.app.a", "com.app.b"],
+            preservingPreviousOnEmpty: true
+        )
+        try require(
+            emptySnapshot == ["com.app.a", "com.app.b"],
+            "Transient empty AX snapshot while collapsed must preserve previously hidden bundles"
+        )
+
+        // Clean non-empty AX scan where all icons are on the right clears the hidden list.
+        let genuinelyEmpty = MenuBarCollapseState.resolvedHiddenBundlesAfterScan(
+            scannedHidden: [],
+            observedBundles: ["com.app.visible"],
+            didTimeOut: false,
+            previous: ["com.app.a"],
+            preservingPreviousOnEmpty: true
+        )
+        try require(
+            genuinelyEmpty.isEmpty,
+            "Clean scan observing only visible icons should allow clearing hidden bundles"
+        )
+    }
+
+    static func auditRegressionChecks() throws {
+        // Hotkey minus key parsing.
+        let cmdMinus = HotkeySettings.parseInput("⌘-")
+        let wordCmdMinus = HotkeySettings.parseInput("Command+-")
+        let optMinus = HotkeySettings.parseInput("⌥-")
+        try require(
+            cmdMinus?.key == "-" && cmdMinus?.command == true &&
+            wordCmdMinus?.key == "-" && wordCmdMinus?.command == true &&
+            optMinus?.key == "-" && optMinus?.option == true,
+            "HotkeySettings.parseInput must parse minus key shortcuts (⌘-, Command+-, ⌥-)"
+        )
+
+        // APFS case-insensitive filename collision avoidance.
+        let dir = URL(fileURLWithPath: "/tmp/organizer-test", isDirectory: true)
+        let deduped = DesktopOrganizerLogic.uniqueDestinationURL(
+            for: "report.pdf",
+            in: dir,
+            existingNames: ["Report.pdf"]
+        )
+        try require(
+            deduped.lastPathComponent == "report (2).pdf",
+            "uniqueDestinationURL must avoid case-insensitive APFS collisions"
+        )
+
+        // Launcher inline 'upper' routes to TextCaseTransformer while preserving VariableNamingStyle.fromCommand.
+        try require(
+            VariableNamingStyle.fromCommand("const") == .constantCase &&
+            VariableNamingStyle.fromCommand("upper") == .constantCase,
+            "VariableNamingStyle.fromCommand must preserve const/upper prefixes for VariableNameTransformer"
+        )
+        let upperParsed = TextCaseTransformer.parseInlineCommand("upper hello world")
+        try require(
+            upperParsed?.preferred == .uppercase && upperParsed?.input == "hello world",
+            "TextCaseTransformer must parse inline 'upper' command"
+        )
+
+        // Newly launched apps after collapsing must stay excluded from the native
+        // allow-list so they do not pop into the collapsed menu bar on wake/Space switch.
+        let allowedAfterNewLaunch = MenuBarCollapseState.allowedBundleIDs(
+            runningBundles: ["com.hidden.left", "com.visible.right", "com.newly.launched"],
+            hiddenBundles: ["com.hidden.left"],
+            ownBundleID: "dev.nookbox.screenshot",
+            baselineAllowedBundles: ["com.visible.right", "dev.nookbox.screenshot"]
+        )
+        try require(
+            allowedAfterNewLaunch.contains("com.visible.right") &&
+            allowedAfterNewLaunch.contains("dev.nookbox.screenshot") &&
+            !allowedAfterNewLaunch.contains("com.hidden.left") &&
+            !allowedAfterNewLaunch.contains("com.newly.launched"),
+            "Post-collapse newly launched apps must stay hidden until the menu bar is expanded"
+        )
+    }
+
     static func main() {
         let checks: [(String, () throws -> Void)] = [
             ("permission_check_is_read_only_and_refreshes", permissionInspection),
@@ -183,7 +342,9 @@ struct PermissionChecks {
             ("legacy_preflight_does_not_block_capture_and_denial_preserves_document", deniedCapture),
             ("pending_capture_preserves_document_and_blocks_reentry", pendingCapture),
             ("capture_error_classification_and_recovery", captureFailure),
-            ("relaunch_literal_path_and_preflight_failure", relaunchArguments)
+            ("relaunch_literal_path_and_preflight_failure", relaunchArguments),
+            ("silent_reset_and_menu_bar_collapse_stability", silentResetAndMenuBarCollapseStability),
+            ("audit_regression_checks", auditRegressionChecks)
         ]
         var failures = 0
         for (name, run) in checks {

@@ -721,13 +721,17 @@ final class FinderActionsCoordinator: NSObject, ObservableObject, NSWindowDelega
                 item: item,
                 grant: grant,
                 onReveal: { NSWorkspace.shared.activateFileViewerSelecting([item.url]) },
-                onGrantWrite: { [weak self] in
+                onGrantWrite: { [weak self] completion in
                     Task.detached(priority: .userInitiated) {
                         do {
                             _ = try FinderFiles.grantWritePermission(items: [item], in: grant)
+                            await MainActor.run {
+                                completion()
+                            }
                         } catch {
                             await MainActor.run { [weak self] in
                                 self?.presentError(error.localizedDescription)
+                                completion()
                             }
                         }
                     }
@@ -979,7 +983,7 @@ private struct FinderFileInfoView: View {
     let item: FinderSelectedItem
     let grant: FinderFolderGrant
     let onReveal: () -> Void
-    let onGrantWrite: () -> Void
+    let onGrantWrite: (@escaping @MainActor () -> Void) -> Void
     let onClose: () -> Void
 
     @StoredState private var info: FinderFiles.FileInfoSnapshot?
@@ -1058,8 +1062,9 @@ private struct FinderFileInfoView: View {
                     .buttonStyle(QuietButton())
                 if let info, !info.isWritable {
                     Button(L("授予写入权限")) {
-                        onGrantWrite()
-                        loadInfo()
+                        onGrantWrite {
+                            loadInfo()
+                        }
                     }
                     .buttonStyle(QuietButton())
                 }

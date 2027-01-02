@@ -77,6 +77,28 @@ final class ToolboxPanel: NSWindow {
     }
 }
 
+private final class ToolboxWindowBox {
+    weak var window: NSWindow?
+}
+
+private struct ToolboxWindowProbe: NSViewRepresentable {
+    let onWindow: (NSWindow?) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        DispatchQueue.main.async { [weak view] in
+            onWindow(view?.window)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if let window = nsView.window {
+            onWindow(window)
+        }
+    }
+}
+
 struct ToolboxView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var pluginManager: PluginManager
@@ -207,6 +229,7 @@ struct ToolboxView: View {
     @StoredState private var qrStatus: String?
     @StoredState private var qrError: String?
     @FocusState private var searchInputFocused: Bool
+    @StoredState private var hostWindowBox = ToolboxWindowBox()
 
     private var visibleTabs: [Tab] {
         if let lockedTab { return [lockedTab] }
@@ -369,10 +392,14 @@ struct ToolboxView: View {
             guard isKeyToolboxNotification(note), activeTab == .json, isSearchVisible else { return }
             closeSearch()
         }
+        .background(ToolboxWindowProbe { hostWindowBox.window = $0 })
     }
 
     private func isKeyToolboxNotification(_ note: Notification) -> Bool {
         guard let sender = note.object as? NSWindow else { return true }
+        if let host = hostWindowBox.window {
+            return sender === host
+        }
         return sender.isKeyWindow
     }
 
@@ -1538,7 +1565,8 @@ struct ToolboxView: View {
             try? await Task.sleep(for: .milliseconds(30))
             searchInputFocused = true
             try? await Task.sleep(for: .milliseconds(15))
-            if let fieldEditor = NSApp.keyWindow?.firstResponder as? NSTextView {
+            let targetWindow = hostWindowBox.window ?? NSApp.keyWindow
+            if let fieldEditor = targetWindow?.firstResponder as? NSTextView {
                 fieldEditor.selectAll(nil)
             }
         }
@@ -3226,6 +3254,7 @@ struct JSONCodeEditor: NSViewRepresentable {
         }
 
         private func rebuildStructure(for text: String, resetFolds: Bool) {
+            let previousFoldedOpenIndices = effectiveFoldedBlocks.map(\.openIndex)
             lineStarts = JSONFoldEngine.lineStarts(in: text)
             allFoldBlocks = JSONFoldEngine.foldableBlocks(in: text)
             var byLine: [Int: JSONFoldBlock] = [:]
@@ -3244,6 +3273,9 @@ struct JSONCodeEditor: NSViewRepresentable {
                 foldedOpenIndices: foldedOpenIndices
             )
             notifyFoldState()
+            if previousFoldedOpenIndices != effectiveFoldedBlocks.map(\.openIndex) {
+                invalidateFoldLayout()
+            }
         }
 
         private func notifyFoldState() {

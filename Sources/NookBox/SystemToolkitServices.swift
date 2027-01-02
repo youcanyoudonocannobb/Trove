@@ -343,8 +343,10 @@ enum AppUninstaller {
                 let infoPlist = url.appendingPathComponent("Contents/Info.plist")
                 let info = NSDictionary(contentsOf: infoPlist) as? [String: Any]
                 let bundleID = (info?["CFBundleIdentifier"] as? String) ?? ""
-                // Skip Apple system apps and NookBox itself.
-                if bundleID.hasPrefix("com.apple.") || bundleID == "dev.nookbox.screenshot" { continue }
+                // Skip Apple system apps and NookBox/Trove itself.
+                if bundleID.hasPrefix("com.apple.")
+                    || bundleID == "dev.nookbox.screenshot"
+                    || bundleID == Bundle.main.bundleIdentifier { continue }
                 let name = (info?["CFBundleDisplayName"] as? String)
                     ?? (info?["CFBundleName"] as? String)
                     ?? url.deletingPathExtension().lastPathComponent

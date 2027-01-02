@@ -2,6 +2,50 @@
 
 All releases include both Chinese (`中文`) and English (`English`) notes.
 
+## [v0.4.6] - 2027-01-02
+
+### 中文
+
+#### 菜单栏收缩稳定性加固 & 锁屏无感内存复位
+- **彻底解决菜单栏收起图标偶发展开 / 闪烁问题**：
+  - 原生菜单栏收起生效期间，亮屏状态不再在 45 秒空闲时重启进程，改为**锁屏 / 显示器息屏 5 秒后（`SuspendingClock` + `CGDisplayIsAsleep` 实时校验）静默复位**（或连续离开电脑 ≥15 分钟才复位），杜绝办公/阅读时因进程重启导致图标弹出闪烁。
+  - 持久化收起名单与白名单基线（`lastHiddenBundles` / `lastAllowedBaselineBundles`），静默重启时跳过提前主动释放断言并在新进程启动瞬间零延迟直接恢复收起，收起期间新启动的应用自动保持隐藏并纳入未读红点监控。
+  - `MenuBarIconScanner` 升级为 8 路并发 AX 扫描（单进程超时 `0.15s`，总上限 `2.0s`），精准记录超时跳过状态并在瞬态空快照时保留已缓存名单，避免卡顿进程拖垮全量扫描或误撤销隐藏断言。
+  - 监听系统唤醒、屏幕唤醒、屏幕解锁、会话激活、显示器参数变化及收起态下的全屏空间切换，通过先激活新断言再释放旧断言实现零闪烁无缝续期，并在瞬态失败时自动重试。
+  - 菜单栏带红点图标直接跟随菜单栏按钮自身 `effectiveAppearance` KVO 变化，无论应用内锁定浅色或深色主题均保持清晰高对比。
+
+#### 全量代码审计与 20+ 项稳定性修复
+- **Dock 预览与桌面整理**：拆分 Dock 预览悬停请求代数与展示抓拍代数，修复 60ms 悬停轮询打断窗口缩略图抓拍及最小化后不刷新的问题；修正桌面整理英文标题栏拖拽区遮挡「隐藏桌面图标」按钮及顶/左边缘缩放、补齐整理/撤销状态同步，并支持 APFS 大小写不敏感重名自动避让。
+- **截图、录屏、水印、OCR 与翻译**：
+  - 修复录屏中途切换系统声音/麦克风时点击取消或停止导致的 `SCStream` 后台泄漏及卡在「正在停止」状态；补齐暂停后恢复瞬间的停止/暂停竞态处理。
+  - 改为多画布 `ObjectIdentifier` 标注提交注册表并按 `activeEditor` 门控渲染，修复隐藏编辑窗覆盖截图贴字提交回调的问题。
+  - 修复序号标注在选中或删除已有气泡后再次点击产生重复编号的问题；修复「图片水印 → 加水印」替换新图片后不重新渲染水印预览的问题。
+  - 修复 OCR 在「表格/公式」模式下新截图/导图仍跑纯文本识别导致结果空白的问题；原图翻译超时自动取消在途任务并回退原图以便重试；修复屏幕取色器快速重开旧 watchdog 误杀新会话、长截图触达上限 Retina 尺寸放大 2 倍、未标注 Retina 图置顶缩小 50% 及有道/腾讯长文本分片翻译丢失换行的问题。
+- **工具箱、系统监控、启动台与访达**：
+  - 修复 JSON 编辑器在折叠块外编辑导致折叠行隐形且胶囊消失的问题；工具箱 `⌘F`/`⌘G`/`Esc` 严格绑定宿主窗口杜绝串窗全选；JSON 本地修复仅在字符串外部规范化中文标点。
+  - 修复 Markdown 预览 `WKUserContentController` 强引用环及无序列表误吞分割线的问题；代码转换追踪并支持清空/关窗即时取消在途 AI 任务；修复窄页 PDF 插入文字越界。
+  - 修复状态面板音量滑块轮询回弹与喇叭区拖动松手误静音问题；补齐 Intel Mac 轻量监控模式 SMC 温度回退；修正应用卸载弹窗关联项提示、访达「授予写入权限」刷新竞态、快捷键手动输入 `⌘-` 解析、启动台 `upper` 全大写触发及第三方 `.prefPane` 名称后缀清理。
+
+### English
+
+#### Menu Bar Collapse Hardening & Screen-Lock Silent Memory Reset
+- **Eliminated Intermittent Menu Bar Uncollapsing & Flicker**:
+  - Deferred idle silent memory resets while native macOS 27+ menu bar collapse is active so Trove never restarts on an awake desktop after 45s; silent resets now run invisibly **5s after screen lock or display sleep** (`SuspendingClock` + live `CGDisplayIsAsleep` verification) or after ≥15 minutes of extended AFK.
+  - Persisted both hidden bundles and pre-collapse allowed baselines (`lastHiddenBundles` / `lastAllowedBaselineBundles`) for zero-delay startup re-assertion without waiting for the 3s watchdog; newly launched apps while collapsed stay hidden automatically and remain covered by unread badge monitoring.
+  - Upgraded `MenuBarIconScanner` to an 8-worker concurrent AX scanner (`0.15s` per-app timeout, `2.0s` cap) with accurate deadline tracking and cache preservation on partial/empty snapshots.
+  - Added seamless zero-flicker assertion renewal across system wake, display wake, screen unlock, session activation, display reconfiguration, and fullscreen Space transitions, plus automatic watchdog retries on transient XPC activation failures and KVO-driven menu bar badge appearance updates.
+
+#### Comprehensive Codebase Audit & 20+ Bug Fixes
+- **Dock Preview & Desktop Organizer**: Split hover-request generation from active-panel capture generation in `DockPreviewController` so the 60ms hover poll never aborts live `SCScreenshotManager` thumbnails or post-minimize refreshes; fixed Desktop Organizer header drag interception in English and along resize borders, synced board Undo availability with Settings, and added case-insensitive APFS collision handling.
+- **Capture, Recording, Watermark, OCR & Translation**:
+  - Tracked audio-toggle segment restarts in `ScreenRecorder` to prevent background `SCStream` leaks on cancel and `.stopping` UI freezes on stop/pause (including mid-resume cancellations).
+  - Replaced single-slot `finishPendingAnnotation` with a multi-canvas registry and `activeEditor`-gated updates so a hidden editor window never drops active in-capture text annotations; prevented duplicate sequence numbers after selecting or deleting existing number callouts; added `imageRevision` tracking in `ImageWatermarkView` so replacing an image in Add Watermark mode immediately re-renders the watermark preview.
+  - Preserved `.table` / `.formula` `ocrMode` on new OCR captures/imports; cancelled timed-out in-place image translation tasks and restored the original image on partial failure so retries remain available; fixed `ScreenColorPicker` watchdog races, Retina point sizing on limit-capped scroll captures and unannotated pins, and newline preservation in chunked Youdao/Tencent translations.
+- **Toolbox, System Monitor, Launcher & Finder**:
+  - Invalidated `NSLayoutManager` fold glyphs whenever JSON edits clear folded blocks, scoped Toolbox `⌘F`/`⌘G`/`Esc` notifications to their own `NSWindow`, and made `JSONTool.localRepair` string-literal-aware so Chinese punctuation inside string values is never corrupted.
+  - Broke the `WKUserContentController` retain cycle in `MarkdownPreviewWebView` and fixed horizontal-rule parsing after bullet lists; tracked and cancelled in-flight `CodeConverterView` tasks on Clear/close; clamped narrow-page PDF text insertion bounds.
+  - Fixed volume slider poll snap-back and speaker-head drag-mute conflicts, added lightweight SMC temperature fallback on Intel Macs, fixed App Uninstaller related-files alert copy, sequenced Finder "Grant Write Permission" before metadata reload, enabled `⌘-` / `Command+-` text shortcut parsing, fixed Launcher `upper` space-trigger routing, and stripped `.prefPane` suffixes in third-party System Settings search.
+
 ## [v0.4.5] - 2027-01-02
 
 ### 中文

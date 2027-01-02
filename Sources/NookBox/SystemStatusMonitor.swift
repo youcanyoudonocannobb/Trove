@@ -8,9 +8,34 @@ import IOKit.pwr_mgt
 
 enum MemoryReclaimer {
     /// Default physical-footprint threshold (45 MB) above which an idle single-process
-    /// session silently resets back to its ~23 MB cold baseline once all windows close
-    /// and the user has been inactive for >= 45 seconds.
+    /// session silently resets back to its ~23 MB cold baseline once all windows close.
     static let defaultIdleResetThresholdBytes: UInt64 = 45 * 1024 * 1024
+    static let defaultAwakeIdleSeconds: TimeInterval = 45.0
+    static let collapsedMenuBarAwakeIdleSeconds: TimeInterval = 15 * 60.0
+    static let lockedScreenResetIdleSeconds: TimeInterval = 4.0
+
+    /// Decides whether an otherwise-eligible idle session should perform a
+    /// silent process reset right now.
+    /// While a native macOS 27+ menu bar collapse assertion is active, resetting
+    /// on an awake screen would briefly release the process-bound assertion and
+    /// expand hidden icons in front of the user. Defer until the screen locks or
+    /// sleeps (zero visible disruption) or extended AFK (>= 15 min).
+    static func shouldPerformSilentMemoryReset(
+        footprintBytes: UInt64,
+        thresholdBytes: UInt64 = defaultIdleResetThresholdBytes,
+        hidIdleSeconds: TimeInterval,
+        isScreenLockedOrAsleep: Bool,
+        hasActiveNativeMenuBarCollapse: Bool
+    ) -> Bool {
+        guard footprintBytes > thresholdBytes else { return false }
+        if isScreenLockedOrAsleep {
+            return hidIdleSeconds >= lockedScreenResetIdleSeconds
+        }
+        let requiredIdle = hasActiveNativeMenuBarCollapse
+            ? collapsedMenuBarAwakeIdleSeconds
+            : defaultAwakeIdleSeconds
+        return hidIdleSeconds >= requiredIdle
+    }
 
     /// Returns this process's own `phys_footprint` in bytes (the exact metric
     /// displayed in macOS Activity Monitor's Memory column).
@@ -591,8 +616,14 @@ final class SystemHardwareSensors: @unchecked Sendable {
                 var ssdTemp = previous?.ssdTemperature
                 if includeTemperature {
                     let hidTemps = readHIDTemperatures(collectReadings: false)
-                    cpuTemp = hidTemps.cpu ?? cpuTemp
-                    gpuTemp = hidTemps.gpu ?? gpuTemp
+                    if hidTemps.cpu == nil {
+                        let smc = readSMC(includeFans: false)
+                        cpuTemp = smc.cpuTemp ?? cpuTemp
+                        gpuTemp = hidTemps.gpu ?? smc.gpuTemp ?? gpuTemp
+                    } else {
+                        cpuTemp = hidTemps.cpu ?? cpuTemp
+                        gpuTemp = hidTemps.gpu ?? gpuTemp
+                    }
                     ssdTemp = hidTemps.ssd ?? ssdTemp
                 }
                 var snap = previous ?? SystemStatusSnapshot()
@@ -885,7 +916,7 @@ final class SystemHardwareSensors: @unchecked Sendable {
         return (cpu, gpu, ssd, sortedReadings)
     }
 
-    private func readSMC() -> (fans: [SystemFanReading], cpuTemp: Double?, gpuTemp: Double?) {
+    private func readSMC(includeFans: Bool = true) -> (fans: [SystemFanReading], cpuTemp: Double?, gpuTemp: Double?) {
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"))
         guard service != 0 else { return ([], nil, nil) }
         defer { IOObjectRelease(service) }
@@ -896,7 +927,7 @@ final class SystemHardwareSensors: @unchecked Sendable {
         defer { IOServiceClose(conn) }
 
         var fans: [SystemFanReading] = []
-        if let fanCount = readSMCValue(conn, key: "FNum").flatMap({ decodeSMCNumber($0) }) {
+        if includeFans, let fanCount = readSMCValue(conn, key: "FNum").flatMap({ decodeSMCNumber($0) }) {
             let count = max(0, min(8, Int(fanCount.rounded())))
             for index in 0..<count {
                 let rpm = readSMCValue(conn, key: "F\(index)Ac").flatMap { decodeSMCNumber($0) } ?? 0
@@ -1117,7 +1148,6 @@ final class SystemStatusController: ObservableObject {
         let scope: SystemSampleScope = forceQuickControls ? .full : currentSampleScope
         let previousSnapshot = self.snapshot
         let inputSource = pollQuickControls ? SystemInputSourceControls.read() : nil
-        let keepRecentVolume = Date().timeIntervalSince(lastVolumeEditAt) < 0.8
         Task.detached(priority: .utility) {
             let (next, wifi, bt, audio) = autoreleasepool {
                 let next = sensors.sample(scope: scope, previous: previousSnapshot)
@@ -1141,7 +1171,7 @@ final class SystemStatusController: ObservableObject {
                         audio: audio,
                         inputSource: inputSource
                     )
-                    if keepRecentVolume {
+                    if Date().timeIntervalSince(self.lastVolumeEditAt) < 0.8 {
                         updatedControls.audio.volume = self.quickControls.audio.volume
                         updatedControls.audio.isMuted = self.quickControls.audio.isMuted
                     }
@@ -1154,7 +1184,6 @@ final class SystemStatusController: ObservableObject {
 
     func refreshQuickControls() {
         let inputSource = SystemInputSourceControls.read()
-        let keepRecentVolume = Date().timeIntervalSince(lastVolumeEditAt) < 0.8
         Task.detached(priority: .userInitiated) {
             let (wifi, bt, audio) = autoreleasepool {
                 (SystemWiFiControls.read(), SystemBluetoothControls.read(), SystemAudioControls.read())
@@ -1167,7 +1196,7 @@ final class SystemStatusController: ObservableObject {
                     audio: audio,
                     inputSource: inputSource
                 )
-                if keepRecentVolume {
+                if Date().timeIntervalSince(self.lastVolumeEditAt) < 0.8 {
                     updated.audio.volume = self.quickControls.audio.volume
                     updated.audio.isMuted = self.quickControls.audio.isMuted
                 }

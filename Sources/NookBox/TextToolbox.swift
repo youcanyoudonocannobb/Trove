@@ -1211,7 +1211,7 @@ enum TextCaseTransformer {
         guard !body.isEmpty else { return nil }
 
         switch token {
-        case "dx", "大写", "转大写", "全大写":
+        case "dx", "upper", "uppercase", "大写", "转大写", "全大写":
             return (.uppercase, body)
         case "xx", "lower", "lowercase", "小写", "转小写", "全小写":
             return (.lowercase, body)
